@@ -37,6 +37,20 @@ interface ChatDao {
     @Query("DELETE FROM messages WHERE chatId = :chatId")
     suspend fun clearMessages(chatId: String)
 
+    @Query("UPDATE messages SET content = :content, contentHtml = :contentHtml WHERE chatId = :chatId AND id = :messageId")
+    suspend fun updateMessageContent(
+        chatId: String,
+        messageId: String,
+        content: String,
+        contentHtml: String,
+    )
+
+    @Query("DELETE FROM messages WHERE chatId = :chatId AND id = :messageId")
+    suspend fun deleteMessage(
+        chatId: String,
+        messageId: String,
+    )
+
     @Transaction
     suspend fun replaceMessages(
         chatId: String,
@@ -69,4 +83,25 @@ interface MailDao {
         deleteMailByFolder(folderId)
         insertMail(messages)
     }
+
+    @Query("UPDATE mail SET isRead = :isRead WHERE id = :id")
+    suspend fun updateReadStatus(
+        id: String,
+        isRead: Boolean,
+    )
+
+    @Query("UPDATE mail SET isFlagged = :isFlagged WHERE id = :id")
+    suspend fun updateFlagStatus(
+        id: String,
+        isFlagged: Boolean,
+    )
+
+    @Query("DELETE FROM mail WHERE id = :id")
+    suspend fun deleteById(id: String)
+
+    @Query("UPDATE mail SET folderId = :folderId WHERE id = :id")
+    suspend fun moveToFolder(
+        id: String,
+        folderId: String,
+    )
 }

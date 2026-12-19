@@ -43,6 +43,8 @@ class RegionConfig
             objectId: String,
         ): String = "https://${regionCode()}-prod.asyncgw.teams.microsoft.com/v1/$tenantId/objects/$objectId/views/imgt2_anim"
 
+        fun amsBase(): String = "https://${regionCode()}-prod.asyncgw.teams.microsoft.com"
+
         fun trouterDefaultUrl(): String = "wss://go-${regionCode()}.trouter.teams.microsoft.com/v4/c"
 
         private fun regionCode(): String =

@@ -53,6 +53,24 @@ data class MailFolder(
     val unreadItemCount: Int = 0,
 )
 
+data class MailAttachment(
+    val id: String,
+    val name: String,
+    val contentType: String = "application/octet-stream",
+    val size: Long = 0L,
+    val isInline: Boolean = false,
+)
+
+data class MailRecipientSuggestion(
+    val name: String,
+    val address: String,
+)
+
+data class MailPage(
+    val messages: List<MailMessage>,
+    val nextLink: String? = null,
+)
+
 data class MailMessage(
     val id: String,
     val subject: String,
@@ -61,13 +79,27 @@ data class MailMessage(
     val fromName: String,
     val fromAddress: String,
     val toRecipients: List<String> = emptyList(),
+    val ccRecipients: List<String> = emptyList(),
+    val bccRecipients: List<String> = emptyList(),
     val receivedDateTime: LocalDateTime,
     val isRead: Boolean = true,
     val isDraft: Boolean = false,
+    val isFlagged: Boolean = false,
     val hasAttachments: Boolean = false,
     val importance: MailImportance = MailImportance.NORMAL,
     val folderId: String = "",
+    val conversationId: String = "",
+    val attachments: List<MailAttachment> = emptyList(),
 )
+
+enum class EventResponse(
+    val graphAction: String,
+    val statusValue: String,
+) {
+    ACCEPT("accept", "accepted"),
+    TENTATIVE("tentativelyAccept", "tentative"),
+    DECLINE("decline", "declined"),
+}
 
 enum class MailImportance {
     LOW,

@@ -180,8 +180,8 @@ class MockRepository
                 MailFolder("junkemail", "Junk Email"),
             )
 
-        private val allMail: List<MailMessage> =
-            listOf(
+        private val allMail: MutableList<MailMessage> =
+            mutableListOf(
                 MailMessage(
                     "e1",
                     "Q1 Review — Action items",
@@ -189,11 +189,16 @@ class MockRepository
                     "",
                     "Patricia VP",
                     "patricia@contoso.com",
+                    toRecipients = listOf("you@contoso.com", "james@contoso.com"),
                     receivedDateTime = now.minusHours(1),
                     isRead = false,
                     hasAttachments = true,
                     importance = MailImportance.HIGH,
                     folderId = "inbox",
+                    attachments =
+                        listOf(
+                            MailAttachment("att1", "Q1-Action-Items.pdf", "application/pdf", 245_760L),
+                        ),
                 ),
                 MailMessage(
                     "e2",
@@ -371,8 +376,131 @@ class MockRepository
 
         fun getMailDetail(messageId: String): MailMessage {
             val mail = allMail.first { it.id == messageId }
-            val body = MAIL_BODIES[messageId] ?: defaultMailBody(mail)
+            val body = mail.body.ifEmpty { MAIL_BODIES[messageId] ?: defaultMailBody(mail) }
             return mail.copy(body = body)
+        }
+
+        fun setMailRead(
+            messageId: String,
+            isRead: Boolean,
+        ) {
+            val idx = allMail.indexOfFirst { it.id == messageId }
+            if (idx >= 0) allMail[idx] = allMail[idx].copy(isRead = isRead)
+        }
+
+        fun setMailFlagged(
+            messageId: String,
+            isFlagged: Boolean,
+        ) {
+            val idx = allMail.indexOfFirst { it.id == messageId }
+            if (idx >= 0) allMail[idx] = allMail[idx].copy(isFlagged = isFlagged)
+        }
+
+        fun deleteMail(messageId: String) {
+            allMail.removeAll { it.id == messageId }
+        }
+
+        fun moveMail(
+            messageId: String,
+            destinationFolderId: String,
+        ) {
+            val idx = allMail.indexOfFirst { it.id == messageId }
+            if (idx >= 0) allMail[idx] = allMail[idx].copy(folderId = destinationFolderId)
+        }
+
+        fun createDraft(
+            to: List<String>,
+            cc: List<String>,
+            bcc: List<String>,
+            subject: String,
+            bodyHtml: String,
+        ): MailMessage {
+            val draft =
+                MailMessage(
+                    id = "draft-${System.currentTimeMillis()}",
+                    subject = subject.ifBlank { "(No subject)" },
+                    bodyPreview = bodyHtml.replace(Regex("<[^>]+>"), " ").trim().take(120),
+                    body = bodyHtml,
+                    fromName = "You",
+                    fromAddress = "you@contoso.com",
+                    toRecipients = to,
+                    ccRecipients = cc,
+                    bccRecipients = bcc,
+                    receivedDateTime = LocalDateTime.now(),
+                    isRead = true,
+                    isDraft = true,
+                    folderId = "drafts",
+                )
+            allMail.add(0, draft)
+            return draft
+        }
+
+        fun updateDraft(
+            draftId: String,
+            to: List<String>,
+            cc: List<String>,
+            bcc: List<String>,
+            subject: String,
+            bodyHtml: String,
+        ): MailMessage {
+            val idx = allMail.indexOfFirst { it.id == draftId }
+            val updated =
+                if (idx >= 0) {
+                    allMail[idx].copy(
+                        subject = subject,
+                        body = bodyHtml,
+                        bodyPreview = bodyHtml.replace(Regex("<[^>]+>"), " ").trim().take(120),
+                        toRecipients = to,
+                        ccRecipients = cc,
+                        bccRecipients = bcc,
+                    )
+                } else {
+                    createDraft(to, cc, bcc, subject, bodyHtml)
+                }
+            if (idx >= 0) allMail[idx] = updated
+            return updated
+        }
+
+        fun createReplyOrForwardDraft(
+            messageId: String,
+            replyAll: Boolean,
+            forward: Boolean,
+        ): MailMessage {
+            val orig = getMailDetail(messageId)
+            val prefix = if (forward) "Fwd: " else "Re: "
+            val subject =
+                if (orig.subject.startsWith(prefix, ignoreCase = true)) orig.subject else "$prefix${orig.subject}"
+            val to = if (forward) emptyList() else listOf(orig.fromAddress).filter { it.isNotEmpty() }
+            val cc = if (replyAll) orig.toRecipients.filter { it != "you@contoso.com" } + orig.ccRecipients else emptyList()
+            val quoted = "<blockquote><p><b>From:</b> ${orig.fromName} &lt;${orig.fromAddress}&gt;</p>${orig.body}</blockquote>"
+            return createDraft(to, cc.distinct(), emptyList(), subject, quoted)
+        }
+
+        fun sendDraft(draftId: String) {
+            val idx = allMail.indexOfFirst { it.id == draftId }
+            if (idx >= 0) {
+                allMail[idx] =
+                    allMail[idx].copy(
+                        isDraft = false,
+                        folderId = "sentitems",
+                        receivedDateTime = LocalDateTime.now(),
+                    )
+            }
+        }
+
+        fun searchRecipients(query: String): List<MailRecipientSuggestion> {
+            val contacts =
+                listOf(
+                    MailRecipientSuggestion("Patricia VP", "patricia@contoso.com"),
+                    MailRecipientSuggestion("James Architect", "james@contoso.com"),
+                    MailRecipientSuggestion("Sarah Designer", "sarah@contoso.com"),
+                    MailRecipientSuggestion("Rachel Social", "rachel@contoso.com"),
+                    MailRecipientSuggestion("Alice Martin", "alice@contoso.com"),
+                    MailRecipientSuggestion("Dev Tanaka", "dev@contoso.com"),
+                )
+            return contacts.filter {
+                it.name.contains(query, ignoreCase = true) || it.address.contains(query, ignoreCase = true)
+            }
         }
 
         private fun defaultMailBody(mail: MailMessage): String =

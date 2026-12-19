@@ -97,12 +97,15 @@ fun MailMessage.toEntity(): MailMessageEntity =
         fromName = fromName,
         fromAddress = fromAddress,
         toRecipientsJson = JSONArray(toRecipients).toString(),
+        ccRecipientsJson = JSONArray(ccRecipients).toString(),
         receivedDateTimeEpoch = receivedDateTime.toEpochMillis(),
         isRead = isRead,
         isDraft = isDraft,
+        isFlagged = isFlagged,
         hasAttachments = hasAttachments,
         importance = importance.name.lowercase(),
         folderId = folderId,
+        conversationId = conversationId,
     )
 
 fun MailMessageEntity.toDomain(): MailMessage =
@@ -114,12 +117,15 @@ fun MailMessageEntity.toDomain(): MailMessage =
         fromName = fromName,
         fromAddress = fromAddress,
         toRecipients = jsonArrayToStringList(toRecipientsJson),
+        ccRecipients = jsonArrayToStringList(ccRecipientsJson),
         receivedDateTime = receivedDateTimeEpoch.toLocalDateTime(),
         isRead = isRead,
         isDraft = isDraft,
+        isFlagged = isFlagged,
         hasAttachments = hasAttachments,
         importance = MailImportance.fromString(importance),
         folderId = folderId,
+        conversationId = conversationId,
     )
 
 // ─── Helpers ────────────────────────────────────────────────

@@ -66,6 +66,16 @@ class TrouterClient
                 val chatId: String,
             ) : Event()
 
+            data class CallCallback(
+                val url: String,
+                val contentEncoding: String?,
+                val body: String,
+            ) : Event()
+
+            data class IncomingCallPush(
+                val rawBody: String,
+            ) : Event()
+
             data object Connected : Event()
 
             data object Disconnected : Event()
@@ -86,6 +96,12 @@ class TrouterClient
 
         @Volatile
         private var trouterSurl: String? = null
+
+        val currentSurl: String?
+            get() = trouterSurl
+
+        val currentEpid: String
+            get() = epid
 
         @Volatile
         private var scope: CoroutineScope? = null
@@ -375,12 +391,39 @@ class TrouterClient
 
                 // Presence notification
                 val url = payload.optString("url", "")
+                val rawBody = payload.optString("body", "")
                 if ("unifiedPresenceService" in url) {
-                    handlePresenceNotification(payload.optString("body", ""))
+                    handlePresenceNotification(rawBody)
                     return
                 }
 
-                val body = JSONObject(payload.optString("body", "{}"))
+                // Calling callbacks routed to our invented callAgent/{callId}/... URLs
+                if ("callAgent/" in url) {
+                    val headers = payload.optJSONObject("headers")
+                    var encoding: String? = null
+                    if (headers != null) {
+                        val keys = headers.keys()
+                        while (keys.hasNext()) {
+                            val key = keys.next()
+                            if (key.equals("content-encoding", ignoreCase = true)) {
+                                encoding = headers.optString(key, "").ifBlank { null }
+                                break
+                            }
+                        }
+                    }
+                    _events.tryEmit(Event.CallCallback(url = url, contentEncoding = encoding, body = rawBody))
+                    return
+                }
+
+                val body = JSONObject(rawBody.ifBlank { "{}" })
+
+                // Incoming call push notifications (evt 107 = 1:1 / Teams call, 109 = group video call)
+                val evt = body.optInt("evt", -1)
+                if (evt == 107 || evt == 109) {
+                    _events.tryEmit(Event.IncomingCallPush(rawBody = rawBody))
+                    return
+                }
+
                 val resourceType = body.optString("resourceType", "")
                 val resource = body.optJSONObject("resource") ?: return
                 val messageType = resource.optString("messagetype", "")

@@ -1,5 +1,13 @@
 package com.squads.app.ui.chats
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
+import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterExitState
 import androidx.compose.animation.core.Animatable
@@ -35,9 +43,19 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Call
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButtonDefaults
 import androidx.compose.material3.Icon
@@ -47,6 +65,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.ScaffoldDefaults
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
@@ -71,12 +90,14 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.navigation3.ui.LocalNavAnimatedContentScope
 import com.squads.app.data.ChatMessage
+import com.squads.app.data.MentionTarget
 import com.squads.app.data.NOTES_CHAT_ID
 import com.squads.app.data.PresenceAvailability
 import com.squads.app.data.graphProfilePhotoUrl
@@ -86,6 +107,7 @@ import com.squads.app.ui.components.GlassBackdrop
 import com.squads.app.ui.components.animateScrollToCenter
 import com.squads.app.ui.components.animateScrollToStart
 import com.squads.app.viewmodel.ChatsViewModel
+import com.squads.app.viewmodel.PendingChatAttachment
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.hazeBlur
@@ -108,6 +130,8 @@ fun ChatDetailScreen(
     viewModel: ChatsViewModel,
     onBack: () -> Unit,
     jumpToFoundMessage: Boolean = false,
+    onAudioCall: ((peerObjectId: String, title: String, chatId: String) -> Unit)? = null,
+    onVideoCall: ((peerObjectId: String, title: String, chatId: String) -> Unit)? = null,
 ) {
     val chat by viewModel.selectedChat.collectAsState()
     val messages by viewModel.messages.collectAsState()
@@ -116,6 +140,10 @@ fun ChatDetailScreen(
     val typingSenders by viewModel.typingSenders.collectAsState()
     val loadingOlder by viewModel.loadingOlder.collectAsState()
     val hasOlder by viewModel.hasOlder.collectAsState()
+    val isUploadingMedia by viewModel.isUploadingMedia.collectAsState()
+    val mentionSuggestions by viewModel.mentionSuggestions.collectAsState()
+    val chatError by viewModel.error.collectAsState()
+    val context = LocalContext.current
     var inputText by remember { mutableStateOf("") }
     var fullscreenImageUrl by remember { mutableStateOf<String?>(null) }
     val listState = rememberLazyListState()
@@ -124,6 +152,43 @@ fun ChatDetailScreen(
     var replyingTo by remember { mutableStateOf<ChatMessage?>(null) }
     var lastReplyTarget by remember { mutableStateOf<ChatMessage?>(null) }
     if (replyingTo != null) lastReplyTarget = replyingTo
+    var editingMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var actionTargetMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var deletingMessage by remember { mutableStateOf<ChatMessage?>(null) }
+    var pendingAttachments by remember { mutableStateOf<List<PendingChatAttachment>>(emptyList()) }
+    var selectedMentions by remember { mutableStateOf<List<MentionTarget>>(emptyList()) }
+
+    val imagePicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+            if (uri != null) {
+                val (name, size) = queryDisplayNameAndSize(context, uri, fallback = "photo.jpg")
+                pendingAttachments = pendingAttachments + PendingChatAttachment(uri, name, isImage = true, sizeBytes = size)
+            }
+        }
+    val filePicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                val (name, size) = queryDisplayNameAndSize(context, uri, fallback = "document")
+                val mime = context.contentResolver.getType(uri).orEmpty()
+                pendingAttachments =
+                    pendingAttachments + PendingChatAttachment(uri, name, isImage = mime.startsWith("image/"), sizeBytes = size)
+            }
+        }
+
+    LaunchedEffect(chatError) {
+        val msg = chatError ?: return@LaunchedEffect
+        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        viewModel.clearError()
+    }
+
+    LaunchedEffect(inputText) {
+        val match = MENTION_TRIGGER_REGEX.find(inputText)
+        if (match != null) {
+            viewModel.searchMentions(match.groupValues[1])
+        } else {
+            viewModel.clearMentionSuggestions()
+        }
+    }
 
     val showScrollToBottom by remember {
         derivedStateOf { listState.firstVisibleItemIndex > 3 }
@@ -281,6 +346,22 @@ fun ChatDetailScreen(
                         if (search.isOpen) {
                             ChatSearchActions(search)
                         } else {
+                            val memberId = currentChat?.memberId
+                            val canCall =
+                                currentChat != null &&
+                                    currentChat.isOneOnOne &&
+                                    currentChat.id != NOTES_CHAT_ID &&
+                                    !memberId.isNullOrBlank()
+                            if (canCall && onAudioCall != null) {
+                                IconButton(onClick = { onAudioCall(memberId, currentChat.title, currentChat.id) }) {
+                                    Icon(Icons.Default.Call, contentDescription = "Audio call")
+                                }
+                            }
+                            if (canCall && onVideoCall != null) {
+                                IconButton(onClick = { onVideoCall(memberId, currentChat.title, currentChat.id) }) {
+                                    Icon(Icons.Default.Videocam, contentDescription = "Video call")
+                                }
+                            }
                             IconButton(onClick = search::open) {
                                 Icon(Icons.Default.Search, contentDescription = "Search in chat")
                             }
@@ -360,12 +441,16 @@ fun ChatDetailScreen(
                                                     Modifier
                                                 },
                                         ) {
-                                            SwipeToReply(onReply = { replyingTo = msg }) {
+                                            SwipeToReply(onReply = {
+                                                editingMessage = null
+                                                replyingTo = msg
+                                            }) {
                                                 MessageRow(
                                                     msg = msg,
                                                     senderPhotoUrl = graphProfilePhotoUrl(msg.senderObjectId),
                                                     isFirstInGroup = isFirstInGroup,
                                                     onImageClick = { url -> fullscreenImageUrl = url },
+                                                    onLongClick = { actionTargetMessage = msg },
                                                 )
                                             }
                                         }
@@ -428,7 +513,57 @@ fun ChatDetailScreen(
             }
 
             AnimatedVisibility(
-                visible = replyingTo != null,
+                visible = mentionSuggestions.isNotEmpty(),
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            ) {
+                MentionSuggestionsPopup(
+                    suggestions = mentionSuggestions,
+                    onSelect = { target ->
+                        val match = MENTION_TRIGGER_REGEX.find(inputText)
+                        if (match != null) {
+                            val prefixEnd = match.range.first + (if (inputText[match.range.first] == '@') 0 else 1)
+                            inputText = inputText.substring(0, prefixEnd) + "@${target.displayName} "
+                        } else {
+                            inputText = "$inputText@${target.displayName} "
+                        }
+                        selectedMentions = (selectedMentions + target).distinctBy { it.mri }
+                        viewModel.clearMentionSuggestions()
+                    },
+                )
+            }
+
+            AnimatedVisibility(
+                visible = pendingAttachments.isNotEmpty(),
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            ) {
+                PendingAttachmentsStrip(
+                    attachments = pendingAttachments,
+                    isUploading = isUploadingMedia,
+                    onRemove = { att -> pendingAttachments = pendingAttachments.filterNot { it.uri == att.uri } },
+                )
+            }
+
+            AnimatedVisibility(
+                visible = editingMessage != null,
+                enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            ) {
+                editingMessage?.let { msg ->
+                    EditBanner(
+                        message = msg,
+                        onDismiss = {
+                            editingMessage = null
+                            inputText = ""
+                            selectedMentions = emptyList()
+                        },
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = replyingTo != null && editingMessage == null,
                 enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
                 exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
             ) {
@@ -443,16 +578,102 @@ fun ChatDetailScreen(
             MessageInput(
                 value = inputText,
                 onValueChange = { inputText = it },
+                canSend = (inputText.isNotBlank() || pendingAttachments.isNotEmpty()) && !isUploadingMedia,
+                isEditing = editingMessage != null,
+                isUploading = isUploadingMedia,
+                onPickImage = { imagePicker.launch("image/*") },
+                onPickFile = { filePicker.launch(arrayOf("*/*")) },
                 onSend = {
-                    if (inputText.isNotBlank()) {
-                        viewModel.sendMessage(chat?.id ?: "", inputText, replyingTo)
+                    val chatId = chat?.id ?: return@MessageInput
+                    val editing = editingMessage
+                    if (editing != null) {
+                        if (inputText.isNotBlank()) {
+                            viewModel.editMessage(chatId, editing, inputText, selectedMentions)
+                            editingMessage = null
+                            inputText = ""
+                            selectedMentions = emptyList()
+                        }
+                    } else if (inputText.isNotBlank() || pendingAttachments.isNotEmpty()) {
+                        viewModel.sendMessage(
+                            chatId = chatId,
+                            content = inputText,
+                            replyTo = replyingTo,
+                            mentions = selectedMentions,
+                            attachments = pendingAttachments,
+                        )
                         inputText = ""
                         replyingTo = null
+                        pendingAttachments = emptyList()
+                        selectedMentions = emptyList()
                     }
                 },
                 hazeState = hazeState,
             )
         }
+    }
+
+    actionTargetMessage?.let { target ->
+        val canModify = target.isFromMe && !target.id.startsWith("local_")
+        MessageActionsSheet(
+            message = target,
+            onReply = {
+                editingMessage = null
+                replyingTo = target
+                actionTargetMessage = null
+            },
+            onCopy = {
+                val clip = ClipData.newPlainText("message", target.content)
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(clip)
+                Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+                actionTargetMessage = null
+            },
+            onEdit =
+                if (canModify) {
+                    {
+                        replyingTo = null
+                        pendingAttachments = emptyList()
+                        editingMessage = target
+                        inputText = target.content
+                        actionTargetMessage = null
+                    }
+                } else {
+                    null
+                },
+            onDelete =
+                if (canModify) {
+                    {
+                        deletingMessage = target
+                        actionTargetMessage = null
+                    }
+                } else {
+                    null
+                },
+            onDismiss = { actionTargetMessage = null },
+        )
+    }
+
+    deletingMessage?.let { target ->
+        AlertDialog(
+            onDismissRequest = { deletingMessage = null },
+            title = { Text("Delete message?") },
+            text = { Text("This message will be deleted for everyone in this chat.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        viewModel.deleteMessage(chat?.id ?: "", target)
+                        deletingMessage = null
+                    },
+                ) {
+                    Text("Delete", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { deletingMessage = null }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 
     // Fullscreen image viewer
@@ -468,9 +689,16 @@ fun ChatDetailScreen(
 private fun MessageInput(
     value: String,
     onValueChange: (String) -> Unit,
+    canSend: Boolean,
+    isEditing: Boolean,
+    isUploading: Boolean,
+    onPickImage: () -> Unit,
+    onPickFile: () -> Unit,
     onSend: () -> Unit,
     hazeState: HazeState,
 ) {
+    var attachMenuOpen by remember { mutableStateOf(false) }
+
     Row(
         modifier =
             Modifier
@@ -479,13 +707,48 @@ private fun MessageInput(
                 .padding(horizontal = 8.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (!isEditing) {
+            Box {
+                IconButton(
+                    onClick = { attachMenuOpen = true },
+                    enabled = !isUploading,
+                ) {
+                    Icon(
+                        Icons.Default.AttachFile,
+                        contentDescription = "Attach photo or file",
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                DropdownMenu(
+                    expanded = attachMenuOpen,
+                    onDismissRequest = { attachMenuOpen = false },
+                ) {
+                    DropdownMenuItem(
+                        text = { Text("Photo / Image") },
+                        leadingIcon = { Icon(Icons.Default.Image, contentDescription = null) },
+                        onClick = {
+                            attachMenuOpen = false
+                            onPickImage()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("File") },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.InsertDriveFile, contentDescription = null) },
+                        onClick = {
+                            attachMenuOpen = false
+                            onPickFile()
+                        },
+                    )
+                }
+            }
+        }
         TextField(
             value = value,
             onValueChange = onValueChange,
             modifier = Modifier.weight(1f),
             placeholder = {
                 Text(
-                    "Type a message",
+                    if (isEditing) "Edit message" else "Type a message",
                     color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
                 )
             },
@@ -503,15 +766,15 @@ private fun MessageInput(
         )
         Spacer(Modifier.width(6.dp))
         SmallFloatingActionButton(
-            onClick = onSend,
+            onClick = { if (canSend) onSend() },
             containerColor =
-                if (value.isNotBlank()) {
+                if (canSend) {
                     MaterialTheme.colorScheme.primary
                 } else {
                     MaterialTheme.colorScheme.surfaceContainerHighest
                 },
             contentColor =
-                if (value.isNotBlank()) {
+                if (canSend) {
                     MaterialTheme.colorScheme.onPrimary
                 } else {
                     MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
@@ -523,14 +786,42 @@ private fun MessageInput(
                     pressedElevation = 0.dp,
                 ),
         ) {
-            Icon(
-                Icons.AutoMirrored.Filled.Send,
-                contentDescription = "Send",
-                modifier = Modifier.size(18.dp),
-            )
+            if (isUploading) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(18.dp),
+                    strokeWidth = 2.dp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
+                Icon(
+                    if (isEditing) Icons.Default.Check else Icons.AutoMirrored.Filled.Send,
+                    contentDescription = if (isEditing) "Save" else "Send",
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }
+
+private fun queryDisplayNameAndSize(
+    context: Context,
+    uri: Uri,
+    fallback: String,
+): Pair<String, Long> {
+    var name = fallback
+    var size = 0L
+    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)?.use { cursor ->
+        if (cursor.moveToFirst()) {
+            val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            if (nameIdx >= 0) cursor.getString(nameIdx)?.takeIf { it.isNotBlank() }?.let { name = it }
+            val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+            if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) size = cursor.getLong(sizeIdx)
+        }
+    }
+    return name to size
+}
+
+private val MENTION_TRIGGER_REGEX = Regex("(?:^|\\s)@([^\\s@]{0,30})$")
 
 // The row has more space above than below, so the tint is drawn with the same margin on both
 // sides of the content. Drawing it, instead of padding the row, keeps the list from moving.

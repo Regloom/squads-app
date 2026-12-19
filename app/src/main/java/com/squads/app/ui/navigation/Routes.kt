@@ -45,4 +45,10 @@ data class MailDetail(
 ) : SearchTarget
 
 @Serializable
+data class MailCompose(
+    val mode: String = "new",
+    val referenceMailId: String? = null,
+) : NavKey
+
+@Serializable
 data object Profile : NavKey

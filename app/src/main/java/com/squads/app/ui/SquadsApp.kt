@@ -35,6 +35,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.navigation3.runtime.NavKey
@@ -42,16 +43,21 @@ import androidx.navigation3.runtime.entryProvider
 import androidx.navigation3.ui.NavDisplay
 import com.squads.app.ui.auth.LoginScreen
 import com.squads.app.ui.calendar.CalendarScreen
+import com.squads.app.ui.calling.CallOverlayHost
+import com.squads.app.ui.calling.rememberAudioPermissionRunner
+import com.squads.app.ui.calling.rememberCameraPermissionRunner
 import com.squads.app.ui.chats.ChatDetailScreen
 import com.squads.app.ui.chats.ChatsScreen
 import com.squads.app.ui.components.EmptyScreen
 import com.squads.app.ui.components.LoadingScreen
 import com.squads.app.ui.components.LocalIsOnline
 import com.squads.app.ui.components.LocalTabReselects
+import com.squads.app.ui.mail.MailComposeScreen
 import com.squads.app.ui.mail.MailDetailScreen
 import com.squads.app.ui.mail.MailScreen
 import com.squads.app.ui.navigation.ChatDetail
 import com.squads.app.ui.navigation.ChatsList
+import com.squads.app.ui.navigation.MailCompose
 import com.squads.app.ui.navigation.MailDetail
 import com.squads.app.ui.navigation.MailList
 import com.squads.app.ui.navigation.Navigator
@@ -62,6 +68,7 @@ import com.squads.app.ui.profile.ProfileScreen
 import com.squads.app.ui.search.SearchScreen
 import com.squads.app.ui.teams.TeamsScreen
 import com.squads.app.viewmodel.AuthViewModel
+import com.squads.app.viewmodel.CallViewModel
 import com.squads.app.viewmodel.ChatsViewModel
 import com.squads.app.viewmodel.MailViewModel
 import com.squads.app.viewmodel.MessageTarget
@@ -106,7 +113,11 @@ private const val CHATS_CONTENT_KEY = "chats"
 private const val MAIL_CONTENT_KEY = "mail"
 
 @Composable
-fun SquadsApp(authViewModel: AuthViewModel = hiltViewModel()) {
+fun SquadsApp(
+    authViewModel: AuthViewModel = hiltViewModel(),
+    pendingMailId: String? = null,
+    onPendingMailConsumed: () -> Unit = {},
+) {
     val isAuthenticated by authViewModel.isAuthenticated.collectAsState()
     val deviceCodeState by authViewModel.deviceCodeState.collectAsState()
     val isLoggingOut by authViewModel.isLoggingOut.collectAsState()
@@ -122,18 +133,37 @@ fun SquadsApp(authViewModel: AuthViewModel = hiltViewModel()) {
             onReset = { authViewModel.resetState() },
         )
     } else {
-        MainApp(authViewModel = authViewModel)
+        MainApp(
+            authViewModel = authViewModel,
+            pendingMailId = pendingMailId,
+            onPendingMailConsumed = onPendingMailConsumed,
+        )
     }
 }
 
 @Composable
-private fun MainApp(authViewModel: AuthViewModel) {
+private fun MainApp(
+    authViewModel: AuthViewModel,
+    pendingMailId: String? = null,
+    onPendingMailConsumed: () -> Unit = {},
+) {
     val navigationState =
         rememberNavigationState(
             startRoute = ChatsList,
             topLevelRoutes = topLevelRoutes,
         )
     val navigator = remember { Navigator(navigationState) }
+    val callViewModel: CallViewModel = hiltViewModel()
+    val withMicPermission = rememberAudioPermissionRunner()
+    val withCameraPermission = rememberCameraPermissionRunner()
+
+    LaunchedEffect(pendingMailId) {
+        if (!pendingMailId.isNullOrBlank()) {
+            navigator.navigate(MailList)
+            navigator.navigate(MailDetail(mailId = pendingMailId))
+            onPendingMailConsumed()
+        }
+    }
     val view = LocalView.current
     val hazeState = remember { HazeState() }
     val isOnline by authViewModel.isOnline.collectAsState()
@@ -148,189 +178,260 @@ private fun MainApp(authViewModel: AuthViewModel) {
 
     @Suppress("UnusedMaterial3ScaffoldPaddingParameter")
     CompositionLocalProvider(LocalIsOnline provides isOnline, LocalTabReselects provides tabReselects) {
-        Scaffold(
-            modifier = Modifier.fillMaxSize(),
-            bottomBar = {
-                if (showBottomBar) {
-                    val hazeStyle = CupertinoMaterials.regular()
-                    ShortNavigationBar(
-                        containerColor = Color.Transparent,
-                        modifier =
-                            Modifier.hazeBlur(
-                                input = HazeInput.Backdrop(hazeState),
-                                style = hazeStyle,
-                            ),
-                    ) {
-                        bottomNavItems.forEach { item ->
-                            ShortNavigationBarItem(
-                                icon = { Icon(item.icon, contentDescription = item.label) },
-                                label = { Text(item.label) },
-                                selected = item.route == navigationState.topLevelRoute,
-                                onClick = {
-                                    view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
-                                    if (item.route == navigationState.topLevelRoute) {
-                                        tabReselects.tryEmit(item.route)
-                                    } else {
-                                        navigator.navigate(item.route)
-                                    }
-                                },
-                                colors =
-                                    ShortNavigationBarItemDefaults.colors(
-                                        selectedIndicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-                                    ),
-                            )
+        Box(modifier = Modifier.fillMaxSize()) {
+            Scaffold(
+                modifier = Modifier.fillMaxSize(),
+                bottomBar = {
+                    if (showBottomBar) {
+                        val hazeStyle = CupertinoMaterials.regular()
+                        ShortNavigationBar(
+                            containerColor = Color.Transparent,
+                            modifier =
+                                Modifier.hazeBlur(
+                                    input = HazeInput.Backdrop(hazeState),
+                                    style = hazeStyle,
+                                ),
+                        ) {
+                            bottomNavItems.forEach { item ->
+                                ShortNavigationBarItem(
+                                    icon = { Icon(item.icon, contentDescription = item.label) },
+                                    label = { Text(item.label) },
+                                    selected = item.route == navigationState.topLevelRoute,
+                                    onClick = {
+                                        view.performHapticFeedback(HapticFeedbackConstants.CLOCK_TICK)
+                                        if (item.route == navigationState.topLevelRoute) {
+                                            tabReselects.tryEmit(item.route)
+                                        } else {
+                                            navigator.navigate(item.route)
+                                        }
+                                    },
+                                    colors =
+                                        ShortNavigationBarItemDefaults.colors(
+                                            selectedIndicatorColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+                                        ),
+                                )
+                            }
                         }
                     }
-                }
-            },
-        ) { _ ->
-            Box(
-                modifier =
-                    Modifier
-                        .fillMaxSize()
-                        .hazeSource(state = hazeState),
-            ) {
-                val provider =
-                    entryProvider {
-                        entry<ChatsList>(
-                            clazzContentKey = { CHATS_CONTENT_KEY },
-                        ) {
-                            val chatsViewModel: ChatsViewModel = hiltViewModel()
-                            ChatsScreen(
-                                viewModel = chatsViewModel,
-                                onChatClick = { chat ->
-                                    navigator.navigate(ChatDetail(chatId = chat.id))
-                                },
-                                onProfileClick = {
-                                    navigator.navigate(Profile)
-                                },
-                            )
-                        }
-
-                        entry<ChatDetail>(
-                            metadata = parentMetadata(CHATS_CONTENT_KEY) + slideInFromRight,
-                        ) { route ->
-                            Surface(modifier = Modifier.fillMaxSize()) {
+                },
+            ) { _ ->
+                Box(
+                    modifier =
+                        Modifier
+                            .fillMaxSize()
+                            .hazeSource(state = hazeState),
+                ) {
+                    val provider =
+                        entryProvider {
+                            entry<ChatsList>(
+                                clazzContentKey = { CHATS_CONTENT_KEY },
+                            ) {
                                 val chatsViewModel: ChatsViewModel = hiltViewModel()
-                                // A system back gesture skips onBack: stop polling when the page leaves instead.
-                                // A rotation also disposes the page, so polling starts again when it comes back.
-                                val target =
-                                    if (route.messageId != null || route.sentAt != null) {
-                                        MessageTarget(route.messageId, route.sentAt)
-                                    } else {
-                                        null
-                                    }
-                                DisposableEffect(route.chatId, target) {
-                                    // Search and a restored page only know the chat id.
-                                    chatsViewModel.openChat(route.chatId)
-                                    target?.let { chatsViewModel.findMessage(route.chatId, it) }
-                                    chatsViewModel.resumeMessagePolling(route.chatId)
-                                    onDispose {
-                                        chatsViewModel.stopMessagePolling(route.chatId)
-                                        target?.let { chatsViewModel.stopFindingMessage(route.chatId, it) }
-                                    }
-                                }
-                                ChatDetailScreen(
+                                ChatsScreen(
                                     viewModel = chatsViewModel,
-                                    jumpToFoundMessage = target != null,
-                                    onBack = {
-                                        chatsViewModel.stopMessagePolling()
-                                        navigator.goBack()
+                                    onChatClick = { chat ->
+                                        navigator.navigate(ChatDetail(chatId = chat.id))
+                                    },
+                                    onProfileClick = {
+                                        navigator.navigate(Profile)
                                     },
                                 )
                             }
-                        }
 
-                        entry<MailList>(
-                            clazzContentKey = { MAIL_CONTENT_KEY },
-                        ) {
-                            val mailViewModel: MailViewModel = hiltViewModel()
-                            MailScreen(
-                                viewModel = mailViewModel,
-                                onMailClick = {
-                                    navigator.navigate(MailDetail(mailId = "selected"))
-                                },
-                            )
-                        }
-
-                        entry<MailDetail>(
-                            metadata = parentMetadata(MAIL_CONTENT_KEY) + slideInFromRight,
-                        ) { route ->
-                            val mailViewModel: MailViewModel = hiltViewModel()
-                            if (route.fromSearch) {
-                                LaunchedEffect(route.mailId) { mailViewModel.openMail(route.mailId) }
-                            }
-                            val goBack = {
-                                navigator.goBack()
-                                mailViewModel.clearSelection()
-                            }
-                            BackHandler(onBack = goBack)
-                            Surface(modifier = Modifier.fillMaxSize()) {
-                                val selectedMail by mailViewModel.selectedMail.collectAsState()
-                                val isDetailLoading by mailViewModel.isDetailLoading.collectAsState()
-                                val authToken by mailViewModel.authToken.collectAsState()
-                                val openMailFailed by mailViewModel.openMailFailed.collectAsState()
-                                if (openMailFailed) {
-                                    EmptyScreen(title = "Could not open this email", subtitle = "Check your connection and try again")
-                                } else if (selectedMail != null) {
-                                    MailDetailScreen(
-                                        mail = selectedMail!!,
-                                        onBack = goBack,
-                                        isBodyLoading = isDetailLoading,
-                                        httpClient = mailViewModel.okHttpClient,
-                                        authToken = authToken,
+                            entry<ChatDetail>(
+                                metadata = parentMetadata(CHATS_CONTENT_KEY) + slideInFromRight,
+                            ) { route ->
+                                Surface(modifier = Modifier.fillMaxSize()) {
+                                    val chatsViewModel: ChatsViewModel = hiltViewModel()
+                                    // A system back gesture skips onBack: stop polling when the page leaves instead.
+                                    // A rotation also disposes the page, so polling starts again when it comes back.
+                                    val target =
+                                        if (route.messageId != null || route.sentAt != null) {
+                                            MessageTarget(route.messageId, route.sentAt)
+                                        } else {
+                                            null
+                                        }
+                                    DisposableEffect(route.chatId, target) {
+                                        // Search and a restored page only know the chat id.
+                                        chatsViewModel.openChat(route.chatId)
+                                        target?.let { chatsViewModel.findMessage(route.chatId, it) }
+                                        chatsViewModel.resumeMessagePolling(route.chatId)
+                                        onDispose {
+                                            chatsViewModel.stopMessagePolling(route.chatId)
+                                            target?.let { chatsViewModel.stopFindingMessage(route.chatId, it) }
+                                        }
+                                    }
+                                    ChatDetailScreen(
+                                        viewModel = chatsViewModel,
+                                        jumpToFoundMessage = target != null,
+                                        onAudioCall = { peerId, title, chatId ->
+                                            withMicPermission {
+                                                callViewModel.callUser(peerObjectId = peerId, displayName = title, chatId = chatId)
+                                            }
+                                        },
+                                        onVideoCall = { peerId, title, chatId ->
+                                            withMicPermission {
+                                                withCameraPermission {
+                                                    callViewModel.callUser(
+                                                        peerObjectId = peerId,
+                                                        displayName = title,
+                                                        chatId = chatId,
+                                                        startWithVideo = true,
+                                                    )
+                                                }
+                                            }
+                                        },
+                                        onBack = {
+                                            chatsViewModel.stopMessagePolling()
+                                            navigator.goBack()
+                                        },
                                     )
-                                } else {
-                                    LoadingScreen()
+                                }
+                            }
+
+                            entry<MailList>(
+                                clazzContentKey = { MAIL_CONTENT_KEY },
+                            ) {
+                                val mailViewModel: MailViewModel = hiltViewModel()
+                                MailScreen(
+                                    viewModel = mailViewModel,
+                                    onMailClick = {
+                                        navigator.navigate(MailDetail(mailId = "selected"))
+                                    },
+                                    onComposeClick = { mode, refId ->
+                                        navigator.navigate(MailCompose(mode = mode, referenceMailId = refId))
+                                    },
+                                )
+                            }
+
+                            entry<MailDetail>(
+                                metadata = parentMetadata(MAIL_CONTENT_KEY) + slideInFromRight,
+                            ) { route ->
+                                val mailViewModel: MailViewModel = hiltViewModel()
+                                val context = LocalContext.current
+                                if (route.fromSearch || route.mailId != "selected") {
+                                    LaunchedEffect(route.mailId) { mailViewModel.openMail(route.mailId) }
+                                }
+                                val goBack = {
+                                    navigator.goBack()
+                                    mailViewModel.clearSelection()
+                                }
+                                BackHandler(onBack = goBack)
+                                Surface(modifier = Modifier.fillMaxSize()) {
+                                    val selectedMail by mailViewModel.selectedMail.collectAsState()
+                                    val isDetailLoading by mailViewModel.isDetailLoading.collectAsState()
+                                    val authToken by mailViewModel.authToken.collectAsState()
+                                    val openMailFailed by mailViewModel.openMailFailed.collectAsState()
+                                    val folders by mailViewModel.folders.collectAsState()
+                                    val downloadingAttachmentId by mailViewModel.downloadingAttachmentId.collectAsState()
+                                    if (openMailFailed) {
+                                        EmptyScreen(title = "Could not open this email", subtitle = "Check your connection and try again")
+                                    } else if (selectedMail != null) {
+                                        val mail = selectedMail!!
+                                        MailDetailScreen(
+                                            mail = mail,
+                                            onBack = goBack,
+                                            isBodyLoading = isDetailLoading,
+                                            httpClient = mailViewModel.okHttpClient,
+                                            authToken = authToken,
+                                            folders = folders,
+                                            downloadingAttachmentId = downloadingAttachmentId,
+                                            onReply = { navigator.navigate(MailCompose(mode = "reply", referenceMailId = mail.id)) },
+                                            onReplyAll = { navigator.navigate(MailCompose(mode = "replyAll", referenceMailId = mail.id)) },
+                                            onForward = { navigator.navigate(MailCompose(mode = "forward", referenceMailId = mail.id)) },
+                                            onToggleRead = { mailViewModel.toggleRead(mail) },
+                                            onToggleFlag = { mailViewModel.toggleFlag(mail) },
+                                            onArchive = { mailViewModel.archiveMail(mail, onDone = goBack) },
+                                            onDelete = { mailViewModel.deleteMail(mail, onDone = goBack) },
+                                            onMoveToFolder = { folderId ->
+                                                mailViewModel.moveMail(mail, destinationFolderId = folderId, onDone = goBack)
+                                            },
+                                            onAttachmentClick = { att ->
+                                                mailViewModel.downloadAndOpenAttachment(context, mail.id, att)
+                                            },
+                                        )
+                                    } else {
+                                        LoadingScreen()
+                                    }
+                                }
+                            }
+
+                            entry<MailCompose>(
+                                metadata = parentMetadata(MAIL_CONTENT_KEY) + slideInFromRight,
+                            ) { route ->
+                                val mailViewModel: MailViewModel = hiltViewModel()
+                                Surface(modifier = Modifier.fillMaxSize()) {
+                                    MailComposeScreen(
+                                        viewModel = mailViewModel,
+                                        mode = route.mode,
+                                        referenceMailId = route.referenceMailId,
+                                        onBack = { navigator.goBack() },
+                                    )
+                                }
+                            }
+
+                            entry<CalendarRoute> {
+                                CalendarScreen(
+                                    onJoinTeamsMeeting = { url, title ->
+                                        val isTeams =
+                                            com.squads.app.calling.signaling.MeetingUrlParser
+                                                .parse(url) != null
+                                        if (isTeams) {
+                                            withMicPermission { callViewModel.joinMeeting(url, title) }
+                                        }
+                                        isTeams
+                                    },
+                                )
+                            }
+                            entry<TeamsRoute> { TeamsScreen() }
+                            entry<SearchRoute> {
+                                SearchScreen(
+                                    onChatClick = { chatId ->
+                                        navigator.openFromSearch(ChatsList, ChatDetail(chatId = chatId, fromSearch = true))
+                                    },
+                                    onMessageClick = { chatId, messageId, sentAt ->
+                                        navigator.openFromSearch(
+                                            ChatsList,
+                                            ChatDetail(chatId = chatId, fromSearch = true, messageId = messageId, sentAt = sentAt),
+                                        )
+                                    },
+                                    onMailClick = { mailId ->
+                                        navigator.openFromSearch(MailList, MailDetail(mailId = mailId, fromSearch = true))
+                                    },
+                                )
+                            }
+
+                            entry<Profile>(metadata = slideInFromRight) {
+                                Surface(modifier = Modifier.fillMaxSize()) {
+                                    ProfileScreen(
+                                        authViewModel = authViewModel,
+                                        onTestAudioCall = {
+                                            withMicPermission { callViewModel.startEchoTestCall() }
+                                        },
+                                        onBack = { navigator.goBack() },
+                                    )
                                 }
                             }
                         }
 
-                        entry<CalendarRoute> { CalendarScreen() }
-                        entry<TeamsRoute> { TeamsScreen() }
-                        entry<SearchRoute> {
-                            SearchScreen(
-                                onChatClick = { chatId ->
-                                    navigator.openFromSearch(ChatsList, ChatDetail(chatId = chatId, fromSearch = true))
-                                },
-                                onMessageClick = { chatId, messageId, sentAt ->
-                                    navigator.openFromSearch(
-                                        ChatsList,
-                                        ChatDetail(chatId = chatId, fromSearch = true, messageId = messageId, sentAt = sentAt),
-                                    )
-                                },
-                                onMailClick = { mailId ->
-                                    navigator.openFromSearch(MailList, MailDetail(mailId = mailId, fromSearch = true))
-                                },
-                            )
-                        }
-
-                        entry<Profile>(metadata = slideInFromRight) {
-                            Surface(modifier = Modifier.fillMaxSize()) {
-                                ProfileScreen(
-                                    authViewModel = authViewModel,
-                                    onBack = { navigator.goBack() },
-                                )
-                            }
-                        }
-                    }
-
-                NavDisplay(
-                    entries = navigationState.toDecoratedEntries(provider),
-                    onBack = { navigator.goBack() },
-                    // Tabs switch at once, as in most apps. Detail pages bring their own slide.
-                    transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
-                    popTransitionSpec = {
-                        slideInHorizontally(initialOffsetX = { -it }) togetherWith
-                            slideOutHorizontally(targetOffsetX = { it })
-                    },
-                    predictivePopTransitionSpec = { _ ->
-                        slideInHorizontally(initialOffsetX = { -it }) togetherWith
-                            slideOutHorizontally(targetOffsetX = { it })
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                )
+                    NavDisplay(
+                        entries = navigationState.toDecoratedEntries(provider),
+                        onBack = { navigator.goBack() },
+                        // Tabs switch at once, as in most apps. Detail pages bring their own slide.
+                        transitionSpec = { EnterTransition.None togetherWith ExitTransition.None },
+                        popTransitionSpec = {
+                            slideInHorizontally(initialOffsetX = { -it }) togetherWith
+                                slideOutHorizontally(targetOffsetX = { it })
+                        },
+                        predictivePopTransitionSpec = { _ ->
+                            slideInHorizontally(initialOffsetX = { -it }) togetherWith
+                                slideOutHorizontally(targetOffsetX = { it })
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
             }
+            CallOverlayHost(callViewModel = callViewModel)
         }
     }
 }

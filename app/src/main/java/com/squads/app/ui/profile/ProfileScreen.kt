@@ -11,6 +11,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -37,6 +38,7 @@ import com.squads.app.viewmodel.AuthViewModel
 fun ProfileScreen(
     authViewModel: AuthViewModel,
     onBack: () -> Unit,
+    onTestAudioCall: (() -> Unit)? = null,
 ) {
     val userName by authViewModel.userName.collectAsState()
     val myUserId by authViewModel.myUserId.collectAsState()
@@ -102,6 +104,29 @@ fun ProfileScreen(
             if (!authViewModel.isDemoMode) {
                 Spacer(Modifier.height(24.dp))
                 CalendarSyncSection()
+                Spacer(Modifier.height(24.dp))
+                MailSyncSection()
+            }
+
+            if (onTestAudioCall != null) {
+                Spacer(Modifier.height(24.dp))
+                Column(modifier = Modifier.padding(horizontal = 24.dp)) {
+                    Text(
+                        "Calling",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedButton(
+                        onClick = onTestAudioCall,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Icon(Icons.Default.Call, contentDescription = null)
+                        Spacer(Modifier.padding(horizontal = 4.dp))
+                        Text("Test audio call (Echo Bot)")
+                    }
+                }
             }
         }
 

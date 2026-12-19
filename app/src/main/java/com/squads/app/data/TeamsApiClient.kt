@@ -36,6 +36,7 @@ private const val SCOPE_CHATSVCAGG = "https://chatsvcagg.teams.microsoft.com/.de
 private const val SCOPE_IC3 = "https://ic3.teams.office.com/.default"
 private const val SCOPE_PRESENCE = "https://presence.teams.microsoft.com/.default"
 private const val SCOPE_SUBSTRATE = "https://substrate.office.com/.default"
+private const val SCOPE_SPACES = "https://api.spaces.skype.com/.default"
 private val FRACTIONAL_SECONDS_REGEX = Regex("(\\.\\d{3})\\d+")
 
 const val USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64; rv:131.0) Gecko/20100101 Firefox/131.0"
@@ -60,6 +61,13 @@ class TeamsApiClient
             get() = authManager.isDemoMode
         private val tokenCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
         private val tokenMutex = Mutex()
+        private val skypeTokenMutex = Mutex()
+
+        @Volatile
+        private var cachedSkypeToken: Pair<String, Long>? = null
+
+        @Volatile
+        private var cachedAmsBase: String? = null
         private val userNameCache = java.util.concurrent.ConcurrentHashMap<String, String>()
 
         private val _myUserId = MutableStateFlow<String?>(null)
@@ -213,8 +221,284 @@ class TeamsApiClient
             headers: Map<String, String> = emptyMap(),
         ) = authenticatedGet(path, SCOPE_GRAPH, headers)
 
-        /** IC3 token for Trouter auth + registrar. */
+        internal suspend fun graphPost(
+            url: String,
+            bodyJson: String = "",
+            headers: Map<String, String> = emptyMap(),
+        ): String {
+            val token = getToken(SCOPE_GRAPH)
+            return httpPostRaw(
+                url = url,
+                body = bodyJson,
+                contentType = "application/json",
+                headers = headers,
+                token = token,
+            )
+        }
+
+        internal suspend fun graphPatch(
+            url: String,
+            bodyJson: String,
+            headers: Map<String, String> = emptyMap(),
+        ): String =
+            withContext(Dispatchers.IO) {
+                val token = getToken(SCOPE_GRAPH)
+                val requestBody = bodyJson.toRequestBody("application/json".toMediaType())
+                val builder =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .patch(requestBody)
+                        .header("Authorization", "Bearer $token")
+                        .header("User-Agent", USER_AGENT)
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    val responseBody = response.body.string()
+                    if (!response.isSuccessful) {
+                        throw HttpException.fromResponse(response.code, responseBody)
+                    }
+                    responseBody
+                }
+            }
+
+        internal suspend fun graphDelete(
+            url: String,
+            headers: Map<String, String> = emptyMap(),
+        ) = withContext(Dispatchers.IO) {
+            val token = getToken(SCOPE_GRAPH)
+            val builder =
+                Request
+                    .Builder()
+                    .url(url)
+                    .delete()
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", USER_AGENT)
+            headers.forEach { (k, v) -> builder.header(k, v) }
+            httpClient.newCall(builder.build()).execute().use { response ->
+                val responseBody = response.body.string()
+                if (!response.isSuccessful) {
+                    throw HttpException.fromResponse(response.code, responseBody)
+                }
+            }
+        }
+
+        internal suspend fun graphGetBytes(
+            url: String,
+            headers: Map<String, String> = emptyMap(),
+        ): ByteArray =
+            withContext(Dispatchers.IO) {
+                val token = getToken(SCOPE_GRAPH)
+                val builder =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .header("Authorization", "Bearer $token")
+                        .header("User-Agent", USER_AGENT)
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        throw HttpException.fromResponse(response.code, response.body.string())
+                    }
+                    response.body.bytes()
+                }
+            }
+
+        internal suspend fun putBytes(
+            url: String,
+            bytes: ByteArray,
+            contentType: String = "application/octet-stream",
+            headers: Map<String, String> = emptyMap(),
+        ): String =
+            withContext(Dispatchers.IO) {
+                val requestBody = bytes.toRequestBody(contentType.toMediaType())
+                val builder =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .put(requestBody)
+                        .header("User-Agent", USER_AGENT)
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    val responseBody = response.body.string()
+                    if (!response.isSuccessful) {
+                        throw HttpException.fromResponse(response.code, responseBody)
+                    }
+                    responseBody
+                }
+            }
+
+        /** IC3 token for Trouter auth + registrar + calling signaling/relay. */
         suspend fun getIc3Token(): String = getToken(SCOPE_IC3)
+
+        /** Spaces token for Teams authz discovery. */
+        suspend fun getSpacesToken(): String = getToken(SCOPE_SPACES)
+
+        internal suspend fun httpDeleteRaw(
+            url: String,
+            body: String? = null,
+            contentType: String = "application/json",
+            headers: Map<String, String> = emptyMap(),
+            token: String? = null,
+        ): String =
+            withContext(Dispatchers.IO) {
+                val builder =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .header("User-Agent", USER_AGENT)
+                if (body != null) {
+                    builder.delete(body.toRequestBody(contentType.toMediaType()))
+                } else {
+                    builder.delete()
+                }
+                token?.let { builder.header("Authorization", "Bearer $it") }
+                headers.forEach { (k, v) -> builder.header(k, v) }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    val responseBody = response.body.string()
+                    if (!response.isSuccessful) {
+                        throw HttpException.fromResponse(response.code, responseBody)
+                    }
+                    responseBody
+                }
+            }
+
+        /** Discovers Teams calling Trouter host & region config via /api/authsvc/v1.0/authz. */
+        suspend fun fetchAuthzCallingTrouterHost(): String? {
+            if (isDemoMode) return null
+            return try {
+                val spacesToken = getSpacesToken()
+                val raw =
+                    httpPostRaw(
+                        url = "https://teams.cloud.microsoft/api/authsvc/v1.0/authz",
+                        body = "",
+                        contentType = "application/json",
+                        token = spacesToken,
+                    )
+                val root = JSONObject(raw)
+                cacheAuthzTokens(root)
+                val gtms = root.optJSONObject("regionGtms")
+                gtms?.optString("calling_trouterUrl", "")?.ifBlank { null }
+            } catch (e: Exception) {
+                Log.w(TAG, "authz calling_trouterUrl lookup failed: ${e.message}")
+                null
+            }
+        }
+
+        private fun cacheAuthzTokens(root: JSONObject) {
+            val tokens = root.optJSONObject("tokens")
+            val skypeToken = tokens?.optString("skypeToken", "")?.ifBlank { null }
+            val expiresIn = tokens?.optLong("expiresIn", 3000L) ?: 3000L
+            if (skypeToken != null) {
+                val expiresAt = (System.currentTimeMillis() / 1000L) + expiresIn
+                cachedSkypeToken = skypeToken to expiresAt
+            }
+            val ams =
+                root
+                    .optJSONObject("regionGtms")
+                    ?.optString("ams", "")
+                    ?.trimEnd('/')
+                    ?.ifBlank { null }
+            if (ams != null && ams.startsWith("https://")) {
+                cachedAmsBase = ams
+            }
+        }
+
+        internal suspend fun getSkypeToken(forceRefresh: Boolean = false): String =
+            skypeTokenMutex.withLock {
+                if (!active) throw SessionExpiredException()
+                val now = System.currentTimeMillis() / 1000L
+                val existing = cachedSkypeToken
+                if (!forceRefresh && existing != null && existing.second > now + 120L) {
+                    return@withLock existing.first
+                }
+                val spacesToken = getSpacesToken()
+                val raw =
+                    httpPostRaw(
+                        url = "https://teams.cloud.microsoft/api/authsvc/v1.0/authz",
+                        body = "",
+                        contentType = "application/json",
+                        token = spacesToken,
+                    )
+                val root = JSONObject(raw)
+                cacheAuthzTokens(root)
+                cachedSkypeToken?.first ?: throw IllegalStateException("authz response missing skypeToken")
+            }
+
+        internal fun invalidateSkypeToken() {
+            cachedSkypeToken = null
+        }
+
+        internal fun resolvedAmsBase(): String = cachedAmsBase ?: regionConfig.amsBase()
+
+        internal suspend fun graphPutBytes(
+            url: String,
+            bytes: ByteArray,
+            contentType: String = "application/octet-stream",
+        ): String =
+            withContext(Dispatchers.IO) {
+                val token = getToken(SCOPE_GRAPH)
+                val requestBody = bytes.toRequestBody(contentType.toMediaType())
+                val request =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .put(requestBody)
+                        .header("Authorization", "Bearer $token")
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                httpClient.newCall(request).execute().use { response ->
+                    val responseBody = response.body.string()
+                    if (!response.isSuccessful) {
+                        throw HttpException.fromResponse(response.code, responseBody)
+                    }
+                    responseBody
+                }
+            }
+
+        internal suspend fun amsPostJson(
+            url: String,
+            jsonBody: String,
+            skypeToken: String,
+        ): Pair<Int, String> =
+            withContext(Dispatchers.IO) {
+                val requestBody = jsonBody.toRequestBody("application/json".toMediaType())
+                val request =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .post(requestBody)
+                        .header("Authorization", "skype_token $skypeToken")
+                        .header("x-ms-client-version", "1415/1.0.0.2018090100")
+                        .header("Accept", "application/json")
+                        .header("User-Agent", USER_AGENT)
+                        .build()
+                httpClient.newCall(request).execute().use { response ->
+                    response.code to response.body.string()
+                }
+            }
+
+        internal suspend fun amsPutBytes(
+            url: String,
+            bytes: ByteArray,
+            skypeToken: String,
+        ): Pair<Int, String> =
+            withContext(Dispatchers.IO) {
+                val requestBody = bytes.toRequestBody("application/octet-stream".toMediaType())
+                val builder =
+                    Request
+                        .Builder()
+                        .url(url)
+                        .put(requestBody)
+                        .header("Authorization", "skype_token $skypeToken")
+                        .header("x-ms-client-version", "1415/1.0.0.2018090100")
+                        .header("User-Agent", USER_AGENT)
+                if (bytes.isNotEmpty()) {
+                    builder.header("Content-Range", "bytes 0-${bytes.size - 1}/${bytes.size}")
+                }
+                httpClient.newCall(builder.build()).execute().use { response ->
+                    response.code to response.body.string()
+                }
+            }
 
         /**
          * Token for [url], or null unless it is https on an allowlisted Microsoft host.
@@ -493,6 +777,8 @@ class TeamsApiClient
         fun invalidateCache() {
             cachedUserDetails = null
             cacheTimestamp = 0L
+            cachedSkypeToken = null
+            cachedAmsBase = null
         }
 
         @Volatile
@@ -920,10 +1206,79 @@ class TeamsApiClient
             clientMessageId: String,
         ) = sendMessageInternal(conversationId, html, clientMessageId)
 
+        suspend fun sendRichMessage(
+            conversationId: String,
+            htmlContent: String,
+            clientMessageId: String,
+            amsReferences: List<String> = emptyList(),
+            mentionsJson: String = "[]",
+            filesJson: String = "[]",
+        ) = sendMessageInternal(
+            conversationId = conversationId,
+            htmlContent = htmlContent,
+            messageId = clientMessageId,
+            amsReferences = amsReferences,
+            mentionsJson = mentionsJson,
+            filesJson = filesJson,
+        )
+
+        suspend fun editMessage(
+            conversationId: String,
+            messageId: String,
+            htmlContent: String,
+            mentionsJson: String = "[]",
+        ) {
+            if (isDemoMode) return
+            val token = getToken(SCOPE_IC3)
+            val url =
+                "${regionConfig.chatsvcBase()}/conversations/${Uri.encode(conversationId)}/messages/${Uri.encode(messageId)}"
+            val props =
+                JSONObject().apply {
+                    put("edittime", System.currentTimeMillis().toString())
+                    if (mentionsJson.isNotBlank() && mentionsJson != "[]") {
+                        put("mentions", mentionsJson)
+                    }
+                }
+            val body =
+                JSONObject().apply {
+                    put("id", messageId)
+                    put("content", htmlContent)
+                    put("messagetype", "RichText/Html")
+                    put("contenttype", "text")
+                    put("properties", props)
+                }
+            try {
+                httpPut(url, body.toString(), "application/json", token)
+            } catch (e: HttpException) {
+                if (e.code == 404) {
+                    kotlinx.coroutines.delay(500L)
+                    httpPut(url, body.toString(), "application/json", token)
+                } else {
+                    throw e
+                }
+            }
+        }
+
+        suspend fun deleteMessage(
+            conversationId: String,
+            messageId: String,
+        ) {
+            if (isDemoMode) return
+            val token = getToken(SCOPE_IC3)
+            val url =
+                "${regionConfig.chatsvcBase()}/conversations/${Uri.encode(
+                    conversationId,
+                )}/messages/${Uri.encode(messageId)}?behavior=softDelete"
+            httpDeleteRaw(url = url, token = token)
+        }
+
         private suspend fun sendMessageInternal(
             conversationId: String,
             htmlContent: String,
             messageId: String,
+            amsReferences: List<String> = emptyList(),
+            mentionsJson: String = "[]",
+            filesJson: String = "[]",
         ) {
             if (isDemoMode) return
             val token = getToken(SCOPE_IC3)
@@ -947,7 +1302,7 @@ class TeamsApiClient
                     put("call_id", "")
                     put("state", 0)
                     put("version", "0")
-                    put("amsreferences", JSONArray())
+                    put("amsreferences", JSONArray(amsReferences))
                     put(
                         "properties",
                         JSONObject().apply {
@@ -956,9 +1311,9 @@ class TeamsApiClient
                             put("title", "")
                             put("cards", "[]")
                             put("links", "[]")
-                            put("mentions", "[]")
+                            put("mentions", mentionsJson.ifBlank { "[]" })
                             put("onbehalfof", JSONObject.NULL)
-                            put("files", "[]")
+                            put("files", filesJson.ifBlank { "[]" })
                             put("policy_violation", JSONObject.NULL)
                             put("format_variant", "TEAMS")
                         },

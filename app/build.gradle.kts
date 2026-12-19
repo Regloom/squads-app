@@ -170,6 +170,9 @@ dependencies {
     // HTML parsing
     implementation("org.jsoup:jsoup:1.24.1")
 
+    // WebRTC for native Teams audio/video calling
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+
     // Browser (CustomTab for OAuth)
     implementation("androidx.browser:browser:1.10.0")
 

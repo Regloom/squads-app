@@ -18,7 +18,9 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
@@ -27,21 +29,48 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.Forward
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.ReplyAll
+import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.AttachFile
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Flag
+import androidx.compose.material.icons.filled.MarkEmailRead
+import androidx.compose.material.icons.filled.MarkEmailUnread
+import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.OutlinedFlag
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.AssistChip
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LoadingIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
+import androidx.compose.material3.SwipeToDismissBox
+import androidx.compose.material3.SwipeToDismissBoxValue
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -61,6 +90,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import com.squads.app.data.MailAttachment
 import com.squads.app.data.MailFolder
 import com.squads.app.data.MailImportance
 import com.squads.app.data.MailMessage
@@ -86,12 +116,22 @@ import java.util.concurrent.atomic.AtomicBoolean
 fun MailScreen(
     viewModel: MailViewModel = hiltViewModel(),
     onMailClick: () -> Unit = {},
+    onComposeClick: (mode: String, referenceMailId: String?) -> Unit = { _, _ -> },
 ) {
     val messages by viewModel.messages.collectAsState()
     val folders by viewModel.folders.collectAsState()
     val currentFolderId by viewModel.currentFolderId.collectAsState()
     val isLoading by viewModel.isLoading.collectAsState()
+    val isLoadingMore by viewModel.isLoadingMore.collectAsState()
+    val hasMore by viewModel.hasMore.collectAsState()
     val foldersLoading by viewModel.foldersLoading.collectAsState()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(Unit) {
+        viewModel.statusMessage.collect { msg ->
+            snackbarHostState.showSnackbar(msg)
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_START) {
         viewModel.onAppResumed()
@@ -102,23 +142,44 @@ fun MailScreen(
         folders = folders,
         foldersLoading = foldersLoading,
         isLoading = isLoading || foldersLoading,
+        isLoadingMore = isLoadingMore,
+        hasMore = hasMore,
         currentFolderId = currentFolderId,
+        snackbarHostState = snackbarHostState,
         onFolderClick = { viewModel.switchFolder(it) },
+        onRefresh = { viewModel.refreshMail(forceRefresh = true) },
+        onLoadMore = { viewModel.loadMore() },
+        onToggleRead = { viewModel.toggleRead(it) },
+        onArchive = { viewModel.archiveMail(it) },
+        onComposeClick = { onComposeClick("new", null) },
         onMailClick = { mail ->
-            viewModel.selectMail(mail)
-            onMailClick()
+            if (mail.isDraft) {
+                onComposeClick("draft", mail.id)
+            } else {
+                viewModel.selectMail(mail)
+                onMailClick()
+            }
         },
     )
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MailListScreen(
     messages: List<MailMessage>,
     folders: List<MailFolder>,
     foldersLoading: Boolean,
     isLoading: Boolean,
+    isLoadingMore: Boolean,
+    hasMore: Boolean,
     currentFolderId: String?,
+    snackbarHostState: SnackbarHostState,
     onFolderClick: (String) -> Unit,
+    onRefresh: () -> Unit,
+    onLoadMore: () -> Unit,
+    onToggleRead: (MailMessage) -> Unit,
+    onArchive: (MailMessage) -> Unit,
+    onComposeClick: () -> Unit,
     onMailClick: (MailMessage) -> Unit,
 ) {
     val systemNavInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
@@ -128,59 +189,194 @@ private fun MailListScreen(
     val showSkeleton = rememberShowSkeleton(isEmpty = messages.isEmpty(), isLoading = isLoading)
     KeepAtTopOnPrepend(listState, messages.firstOrNull()?.id)
 
-    GlassHeaderScaffold(
-        scrolled = listState.canScrollBackward,
-        header = {
-            ScreenHeader("Mail")
-            // Keep the chip row while folders load and once any folder exists, so the header height stays the same.
-            if (folders.isNotEmpty() || foldersLoading) {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 20.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+    // Infinite scroll trigger when nearing the end of loaded messages
+    val shouldLoadMore by remember(hasMore, isLoadingMore) {
+        derivedStateOf {
+            if (!hasMore || isLoadingMore) return@derivedStateOf false
+            val lastVisible =
+                listState.layoutInfo.visibleItemsInfo
+                    .lastOrNull()
+                    ?.index ?: 0
+            val total = listState.layoutInfo.totalItemsCount
+            total > 0 && lastVisible >= total - 5
+        }
+    }
+    LaunchedEffect(shouldLoadMore) {
+        if (shouldLoadMore) onLoadMore()
+    }
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        GlassHeaderScaffold(
+            scrolled = listState.canScrollBackward,
+            header = {
+                ScreenHeader("Mail")
+                // Keep the chip row while folders load and once any folder exists, so the header height stays the same.
+                if (folders.isNotEmpty() || foldersLoading) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (folders.isEmpty()) {
+                            item {
+                                // The hidden chip gives the row the exact height of real chips.
+                                Box(contentAlignment = Alignment.CenterStart) {
+                                    FilterChip(
+                                        selected = false,
+                                        onClick = {},
+                                        enabled = false,
+                                        label = { Text("Inbox") },
+                                        modifier = Modifier.alpha(0f).clearAndSetSemantics {},
+                                    )
+                                    FolderChipsSkeleton()
+                                }
+                            }
+                        }
+                        items(folders, key = { it.id }) { folder ->
+                            val chipLabel =
+                                if (folder.unreadItemCount > 0) {
+                                    "${folder.displayName} (${folder.unreadItemCount})"
+                                } else {
+                                    folder.displayName
+                                }
+                            FilterChip(
+                                selected = folder.id == currentFolderId,
+                                onClick = { onFolderClick(folder.id) },
+                                label = { Text(chipLabel) },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                }
+            },
+        ) { padding ->
+            if (showSkeleton) {
+                ListSkeleton(PaddingValues(top = padding.calculateTopPadding()))
+                return@GlassHeaderScaffold
+            }
+            PullToRefreshBox(
+                isRefreshing = isLoading && messages.isNotEmpty(),
+                onRefresh = onRefresh,
+                modifier = Modifier.fillMaxSize(),
+            ) {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding =
+                        PaddingValues(
+                            top = padding.calculateTopPadding(),
+                            bottom = BottomNavHeight + systemNavInset + 80.dp,
+                        ),
                 ) {
-                    if (folders.isEmpty()) {
-                        item {
-                            // The hidden chip gives the row the exact height of real chips.
-                            Box(contentAlignment = Alignment.CenterStart) {
-                                FilterChip(
-                                    selected = false,
-                                    onClick = {},
-                                    enabled = false,
-                                    label = { Text("Inbox") },
-                                    modifier = Modifier.alpha(0f).clearAndSetSemantics {},
-                                )
-                                FolderChipsSkeleton()
+                    items(messages, key = { it.id }, contentType = { "mail" }) { mail ->
+                        SwipeableMailRow(
+                            mail = mail,
+                            onClick = { onMailClick(mail) },
+                            onToggleRead = { onToggleRead(mail) },
+                            onArchive = { onArchive(mail) },
+                        )
+                        HorizontalDivider(
+                            modifier = Modifier.padding(start = 76.dp),
+                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
+                        )
+                    }
+                    if (isLoadingMore) {
+                        item(key = "loading-more") {
+                            Box(
+                                modifier = Modifier.fillMaxWidth().padding(16.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
                             }
                         }
                     }
-                    items(folders, key = { it.id }) { folder ->
-                        FilterChip(
-                            selected = folder.id == currentFolderId,
-                            onClick = { onFolderClick(folder.id) },
-                            label = { Text(folder.displayName) },
+                }
+            }
+        }
+
+        FloatingActionButton(
+            onClick = onComposeClick,
+            modifier =
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 20.dp, bottom = BottomNavHeight + systemNavInset + 16.dp),
+        ) {
+            Icon(Icons.Default.Edit, contentDescription = "Compose email")
+        }
+
+        SnackbarHost(
+            hostState = snackbarHostState,
+            modifier =
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = BottomNavHeight + systemNavInset + 8.dp),
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SwipeableMailRow(
+    mail: MailMessage,
+    onClick: () -> Unit,
+    onToggleRead: () -> Unit,
+    onArchive: () -> Unit,
+) {
+    val currentMail by rememberUpdatedState(mail)
+    val dismissState =
+        rememberSwipeToDismissBoxState(
+            confirmValueChange = { value ->
+                when (value) {
+                    SwipeToDismissBoxValue.StartToEnd -> {
+                        onToggleRead()
+                        false
+                    }
+                    SwipeToDismissBoxValue.EndToStart -> {
+                        onArchive()
+                        true
+                    }
+                    SwipeToDismissBoxValue.Settled -> false
+                }
+            },
+        )
+
+    SwipeToDismissBox(
+        state = dismissState,
+        backgroundContent = {
+            val direction = dismissState.dismissDirection
+            val bgColor =
+                when (direction) {
+                    SwipeToDismissBoxValue.StartToEnd -> MaterialTheme.colorScheme.primaryContainer
+                    SwipeToDismissBoxValue.EndToStart -> MaterialTheme.colorScheme.tertiaryContainer
+                    SwipeToDismissBoxValue.Settled -> Color.Transparent
+                }
+            val alignment =
+                if (direction == SwipeToDismissBoxValue.StartToEnd) Alignment.CenterStart else Alignment.CenterEnd
+            Box(
+                modifier = Modifier.fillMaxSize().background(bgColor).padding(horizontal = 24.dp),
+                contentAlignment = alignment,
+            ) {
+                when (direction) {
+                    SwipeToDismissBoxValue.StartToEnd -> {
+                        Icon(
+                            if (currentMail.isRead) Icons.Default.MarkEmailUnread else Icons.Default.MarkEmailRead,
+                            contentDescription = "Toggle read",
+                            tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                     }
+                    SwipeToDismissBoxValue.EndToStart -> {
+                        Icon(
+                            Icons.Default.Archive,
+                            contentDescription = "Archive",
+                            tint = MaterialTheme.colorScheme.onTertiaryContainer,
+                        )
+                    }
+                    SwipeToDismissBoxValue.Settled -> Unit
                 }
-                Spacer(Modifier.height(4.dp))
             }
         },
-    ) { padding ->
-        if (showSkeleton) {
-            ListSkeleton(PaddingValues(top = padding.calculateTopPadding()))
-            return@GlassHeaderScaffold
-        }
-        LazyColumn(
-            state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(top = padding.calculateTopPadding(), bottom = BottomNavHeight + systemNavInset),
-        ) {
-            items(messages, key = { it.id }, contentType = { "mail" }) { mail ->
-                MailRow(mail = mail, onClick = { onMailClick(mail) })
-                HorizontalDivider(
-                    modifier = Modifier.padding(start = 76.dp),
-                    color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
-                )
-            }
+    ) {
+        Surface(color = MaterialTheme.colorScheme.background) {
+            MailRow(mail = mail, onClick = onClick)
         }
     }
 }
@@ -212,6 +408,14 @@ private fun MailRow(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.weight(1f),
                 ) {
+                    if (mail.isDraft) {
+                        Text(
+                            text = "[Draft] ",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.error,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
                     Text(
                         text = mail.fromName,
                         style = MaterialTheme.typography.bodyLarge,
@@ -226,6 +430,15 @@ private fun MailRow(
                             contentDescription = null,
                             modifier = Modifier.height(16.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (mail.isFlagged) {
+                        Spacer(Modifier.width(4.dp))
+                        Icon(
+                            Icons.Default.Flag,
+                            contentDescription = "Flagged",
+                            modifier = Modifier.size(15.dp),
+                            tint = MaterialTheme.colorScheme.error,
                         )
                     }
                 }
@@ -275,7 +488,22 @@ fun MailDetailScreen(
     isBodyLoading: Boolean = false,
     httpClient: OkHttpClient? = null,
     authToken: String? = null,
+    folders: List<MailFolder> = emptyList(),
+    downloadingAttachmentId: String? = null,
+    onReply: () -> Unit = {},
+    onReplyAll: () -> Unit = {},
+    onForward: () -> Unit = {},
+    onToggleRead: () -> Unit = {},
+    onToggleFlag: () -> Unit = {},
+    onArchive: () -> Unit = {},
+    onDelete: () -> Unit = {},
+    onMoveToFolder: (String) -> Unit = {},
+    onAttachmentClick: (MailAttachment) -> Unit = {},
 ) {
+    var menuExpanded by remember { mutableStateOf(false) }
+    var showMoveDialog by remember { mutableStateOf(false) }
+    var showRecipients by remember { mutableStateOf(false) }
+
     Scaffold(
         topBar = {
             TopAppBar(
@@ -285,7 +513,79 @@ fun MailDetailScreen(
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
                     }
                 },
+                actions = {
+                    IconButton(onClick = onToggleFlag) {
+                        Icon(
+                            if (mail.isFlagged) Icons.Default.Flag else Icons.Default.OutlinedFlag,
+                            contentDescription = if (mail.isFlagged) "Remove flag" else "Flag",
+                            tint = if (mail.isFlagged) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+                        )
+                    }
+                    IconButton(onClick = onArchive) {
+                        Icon(Icons.Default.Archive, contentDescription = "Archive")
+                    }
+                    IconButton(onClick = onDelete) {
+                        Icon(Icons.Default.Delete, contentDescription = "Delete")
+                    }
+                    Box {
+                        IconButton(onClick = { menuExpanded = true }) {
+                            Icon(Icons.Default.MoreVert, contentDescription = "More actions")
+                        }
+                        DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                            DropdownMenuItem(
+                                text = { Text(if (mail.isRead) "Mark as unread" else "Mark as read") },
+                                leadingIcon = {
+                                    Icon(
+                                        if (mail.isRead) Icons.Default.MarkEmailUnread else Icons.Default.MarkEmailRead,
+                                        contentDescription = null,
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onToggleRead()
+                                },
+                            )
+                            if (folders.isNotEmpty()) {
+                                DropdownMenuItem(
+                                    text = { Text("Move to folder") },
+                                    leadingIcon = { Icon(Icons.Default.DriveFileMove, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        showMoveDialog = true
+                                    },
+                                )
+                            }
+                        }
+                    }
+                },
             )
+        },
+        bottomBar = {
+            Surface(tonalElevation = 2.dp) {
+                Column(modifier = Modifier.fillMaxWidth().navigationBarsPadding()) {
+                    HorizontalDivider()
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        TextButton(onClick = onReply) {
+                            Icon(Icons.AutoMirrored.Filled.Reply, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Reply")
+                        }
+                        TextButton(onClick = onReplyAll) {
+                            Icon(Icons.AutoMirrored.Filled.ReplyAll, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Reply all")
+                        }
+                        TextButton(onClick = onForward) {
+                            Icon(Icons.AutoMirrored.Filled.Forward, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Forward")
+                        }
+                    }
+                }
+            }
         },
     ) { innerPadding ->
         Column(
@@ -294,21 +594,29 @@ fun MailDetailScreen(
                     .fillMaxSize()
                     .padding(innerPadding),
         ) {
-            Column(modifier = Modifier.padding(horizontal = 20.dp)) {
+            Column(
+                modifier =
+                    Modifier
+                        .fillMaxWidth()
+                        .clickable { showRecipients = !showRecipients }
+                        .padding(horizontal = 20.dp),
+            ) {
                 Spacer(Modifier.height(8.dp))
 
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Avatar(name = mail.fromName, size = 40.dp, photoUrl = graphProfilePhotoUrl(mail.fromAddress))
                     Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text(mail.fromName, fontWeight = FontWeight.SemiBold)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(mail.fromName, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         Text(
                             mail.fromAddress,
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    Spacer(Modifier.weight(1f))
+                    Spacer(Modifier.width(8.dp))
                     Text(
                         mail.receivedDateTime.toRelativeTime(),
                         style = MaterialTheme.typography.bodySmall,
@@ -316,7 +624,47 @@ fun MailDetailScreen(
                     )
                 }
 
-                Spacer(Modifier.height(20.dp))
+                if (showRecipients && (mail.toRecipients.isNotEmpty() || mail.ccRecipients.isNotEmpty())) {
+                    Spacer(Modifier.height(8.dp))
+                    if (mail.toRecipients.isNotEmpty()) {
+                        Text(
+                            text = "To: ${mail.toRecipients.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    if (mail.ccRecipients.isNotEmpty()) {
+                        Text(
+                            text = "Cc: ${mail.ccRecipients.joinToString(", ")}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+
+                if (mail.attachments.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(mail.attachments, key = { it.id }) { att ->
+                            val isDownloading = downloadingAttachmentId == att.id
+                            val sizeLabel = MailAttachmentHelper.formatSize(att.size)
+                            val text = if (sizeLabel.isNotEmpty()) "${att.name} · $sizeLabel" else att.name
+                            AssistChip(
+                                onClick = { onAttachmentClick(att) },
+                                label = { Text(text, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                                leadingIcon = {
+                                    if (isDownloading) {
+                                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                                    } else {
+                                        Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                },
+                            )
+                        }
+                    }
+                }
+
+                Spacer(Modifier.height(12.dp))
                 HorizontalDivider()
             }
 
@@ -362,6 +710,34 @@ fun MailDetailScreen(
                 }
             }
         }
+    }
+
+    if (showMoveDialog) {
+        AlertDialog(
+            onDismissRequest = { showMoveDialog = false },
+            title = { Text("Move to folder") },
+            text = {
+                Column {
+                    folders.forEach { folder ->
+                        Row(
+                            modifier =
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        showMoveDialog = false
+                                        onMoveToFolder(folder.id)
+                                    }.padding(vertical = 12.dp, horizontal = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(folder.displayName, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMoveDialog = false }) { Text("Cancel") }
+            },
+        )
     }
 }
 

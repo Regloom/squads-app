@@ -63,4 +63,20 @@ class ChatRepository
         ) {
             chatDao.insertMessages(listOf(message.toEntity(chatId)))
         }
+
+        suspend fun updateLocalMessage(
+            chatId: String,
+            messageId: String,
+            content: String,
+            contentHtml: String,
+        ) {
+            chatDao.updateMessageContent(chatId, messageId, content, contentHtml)
+        }
+
+        suspend fun deleteLocalMessage(
+            chatId: String,
+            messageId: String,
+        ) {
+            chatDao.deleteMessage(chatId, messageId)
+        }
     }

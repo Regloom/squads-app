@@ -1,0 +1,195 @@
+package com.squads.app.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+
+data class MentionTarget(
+    val mri: String,
+    val displayName: String,
+)
+
+data class AmsUploadedImage(
+    val objectId: String,
+    val url: String,
+    val filename: String,
+)
+
+data class UploadedChatFile(
+    val itemId: String,
+    val filename: String,
+    val fileType: String,
+    val webUrl: String,
+    val shareUrl: String,
+    val sizeBytes: Long,
+)
+
+data class ComposedChatMessage(
+    val html: String,
+    val plainText: String,
+    val amsReferences: List<String>,
+    val mentionsJson: String,
+    val filesJson: String,
+    val imageUrls: List<String>,
+)
+
+/**
+ * Pure builder for Teams `RichText/Html` messages with replies, `@mentions`,
+ * inline AMS images, and OneDrive file attachments.
+ */
+object ChatMessageComposer {
+    private val WHITESPACE_RUN = Regex("\\s+")
+
+    fun compose(
+        text: String,
+        mentions: List<MentionTarget> = emptyList(),
+        replyTo: ChatMessage? = null,
+        senderDisplayName: String = "You",
+        images: List<AmsUploadedImage> = emptyList(),
+        files: List<UploadedChatFile> = emptyList(),
+    ): ComposedChatMessage {
+        val (bodyHtml, mentionsArray) = buildTextAndMentions(text, mentions)
+
+        val htmlParts = mutableListOf<String>()
+        if (replyTo != null) {
+            val replyName =
+                (if (replyTo.isFromMe) senderDisplayName else replyTo.senderName)
+                    .replace(WHITESPACE_RUN, " ")
+                    .trim()
+                    .escapeForTeamsHtml()
+            val preview = replyTo.content.take(200).escapeForTeamsHtml()
+            htmlParts +=
+                "<blockquote itemtype=\"http://schema.skype.com/Reply\">" +
+                "<strong>$replyName</strong>" +
+                "<div itemprop=\"preview\">$preview</div>" +
+                "</blockquote>"
+        }
+
+        if (bodyHtml.isNotBlank()) {
+            htmlParts += if (replyTo != null || images.isNotEmpty() || files.isNotEmpty()) "<p>$bodyHtml</p>" else bodyHtml
+        }
+
+        for (img in images) {
+            val safeUrl = img.url.escapeForTeamsHtml()
+            val safeId = img.objectId.escapeForTeamsHtml()
+            val safeAlt = img.filename.escapeForTeamsHtml()
+            htmlParts +=
+                "<p><img itemscope=\"\" itemtype=\"http://schema.skype.com/AMSImage\" " +
+                "src=\"$safeUrl\" itemid=\"$safeId\" alt=\"$safeAlt\"></p>"
+        }
+
+        val filesArray = JSONArray()
+        for (file in files) {
+            filesArray.put(buildFileJson(file))
+            val safeHref = file.shareUrl.ifBlank { file.webUrl }.escapeForTeamsHtml()
+            val safeName = file.filename.escapeForTeamsHtml()
+            htmlParts += "<p><a href=\"$safeHref\">$safeName</a></p>"
+        }
+
+        val plainSummary =
+            buildList {
+                if (text.isNotBlank()) add(text.trim())
+                if (images.isNotEmpty()) add(if (images.size == 1) "[Image]" else "[${images.size} images]")
+                files.forEach { add("[File: ${it.filename}]") }
+            }.joinToString(" ")
+
+        return ComposedChatMessage(
+            html = htmlParts.joinToString(""),
+            plainText = plainSummary,
+            amsReferences = images.map { it.objectId },
+            mentionsJson = mentionsArray.toString(),
+            filesJson = filesArray.toString(),
+            imageUrls = images.map { it.url },
+        )
+    }
+
+    /**
+     * Replaces each `@DisplayName` occurrence in [text] matching a [MentionTarget]
+     * with a Teams `<span itemtype="http://schema.skype.com/Mention" id="N">` tag
+     * and returns `(html, mentionsJsonArray)`.
+     */
+    fun buildTextAndMentions(
+        text: String,
+        mentions: List<MentionTarget>,
+    ): Pair<String, JSONArray> {
+        if (text.isEmpty() || mentions.isEmpty()) {
+            return text.escapeForTeamsHtml() to JSONArray()
+        }
+
+        // Longest displayName first so "@Alex Smith" matches before "@Alex".
+        val sortedTargets = mentions.distinctBy { it.mri }.sortedByDescending { it.displayName.length }
+        val result = StringBuilder()
+        val mentionsArray = JSONArray()
+        var cursor = 0
+        var mentionId = 0
+
+        while (cursor < text.length) {
+            if (text[cursor] == '@') {
+                val matched =
+                    sortedTargets.firstOrNull { target ->
+                        val token = "@${target.displayName}"
+                        text.regionMatches(cursor, token, 0, token.length, ignoreCase = false) &&
+                            isBoundaryAfter(text, cursor + token.length)
+                    }
+                if (matched != null) {
+                    val escapedName = matched.displayName.escapeForTeamsHtml()
+                    result.append("<span itemtype=\"http://schema.skype.com/Mention\" id=\"$mentionId\">$escapedName</span>")
+                    mentionsArray.put(
+                        JSONObject()
+                            .put("id", mentionId)
+                            .put("mri", matched.mri)
+                            .put("displayName", matched.displayName)
+                            .put("mentionType", "person"),
+                    )
+                    mentionId++
+                    cursor += 1 + matched.displayName.length
+                    continue
+                }
+            }
+            val nextAt = text.indexOf('@', cursor + 1).let { if (it < 0) text.length else it }
+            result.append(text.substring(cursor, nextAt).escapeForTeamsHtml())
+            cursor = nextAt
+        }
+
+        return result.toString() to mentionsArray
+    }
+
+    private fun isBoundaryAfter(
+        text: String,
+        index: Int,
+    ): Boolean {
+        if (index >= text.length) return true
+        val ch = text[index]
+        return !ch.isLetterOrDigit() && ch != '_'
+    }
+
+    fun buildFileJson(file: UploadedChatFile): JSONObject {
+        val baseUrl =
+            try {
+                val uri = URI(file.webUrl)
+                "${uri.scheme}://${uri.host}"
+            } catch (_: Exception) {
+                ""
+            }
+        val objectUrl = file.shareUrl.ifBlank { file.webUrl }
+        return JSONObject()
+            .put("@type", "http://schema.skype.com/File")
+            .put("version", 2)
+            .put("id", file.itemId)
+            .put("itemid", file.itemId)
+            .put("baseUrl", baseUrl)
+            .put("type", file.fileType.lowercase())
+            .put("title", file.filename)
+            .put("fileName", file.filename)
+            .put("fileType", file.fileType.lowercase())
+            .put("state", "active")
+            .put("objectUrl", objectUrl)
+            .put(
+                "fileInfo",
+                JSONObject()
+                    .put("itemId", file.itemId)
+                    .put("fileUrl", file.webUrl)
+                    .put("shareUrl", objectUrl),
+            )
+    }
+}

@@ -43,10 +43,13 @@ data class MailMessageEntity(
     val fromName: String,
     val fromAddress: String,
     val toRecipientsJson: String, // JSON array
+    val ccRecipientsJson: String = "[]", // JSON array
     val receivedDateTimeEpoch: Long,
     val isRead: Boolean,
     val isDraft: Boolean,
+    val isFlagged: Boolean = false,
     val hasAttachments: Boolean,
     val importance: String,
     val folderId: String = "",
+    val conversationId: String = "",
 )

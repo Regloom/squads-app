@@ -25,3 +25,7 @@
     *** Companion;
 }
 -keep class com.squads.app.ui.navigation.** { *; }
+
+# WebRTC native JNI bindings
+-keep class org.webrtc.** { *; }
+-dontwarn org.webrtc.**

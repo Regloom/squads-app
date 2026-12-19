@@ -1,20 +1,29 @@
 package com.squads.app.viewmodel
 
+import android.content.Context
+import android.net.Uri
 import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.squads.app.auth.AuthManager
+import com.squads.app.data.AmsUploadedImage
 import com.squads.app.data.ChatConversation
+import com.squads.app.data.ChatMediaApi
 import com.squads.app.data.ChatMessage
+import com.squads.app.data.ChatMessageComposer
 import com.squads.app.data.EmojiManager
+import com.squads.app.data.MentionTarget
 import com.squads.app.data.NetworkMonitor
 import com.squads.app.data.PresenceAvailability
 import com.squads.app.data.TeamsApiClient
 import com.squads.app.data.TrouterClient
+import com.squads.app.data.UploadedChatFile
 import com.squads.app.data.escapeForTeamsHtml
 import com.squads.app.data.repository.ChatRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -28,15 +37,25 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import kotlin.random.Random
+
+data class PendingChatAttachment(
+    val uri: Uri,
+    val name: String,
+    val isImage: Boolean,
+    val sizeBytes: Long = 0L,
+)
 
 @HiltViewModel
 class ChatsViewModel
     @Inject
     constructor(
+        @param:ApplicationContext private val appContext: Context,
         private val api: TeamsApiClient,
+        private val chatMediaApi: ChatMediaApi,
         private val chatRepository: ChatRepository,
         private val networkMonitor: NetworkMonitor,
         private val trouterClient: TrouterClient,
@@ -84,6 +103,13 @@ class ChatsViewModel
 
         private val _error = MutableStateFlow<String?>(null)
         val error: StateFlow<String?> = _error
+
+        private val _isUploadingMedia = MutableStateFlow(false)
+        val isUploadingMedia: StateFlow<Boolean> = _isUploadingMedia
+
+        private val _mentionSuggestions = MutableStateFlow<List<MentionTarget>>(emptyList())
+        val mentionSuggestions: StateFlow<List<MentionTarget>> = _mentionSuggestions
+        private var mentionSearchJob: Job? = null
 
         // True while the search in the open chat loads older pages to find a match.
         private val _searchingOlder = MutableStateFlow(false)
@@ -237,7 +263,10 @@ class ChatsViewModel
                         is TrouterClient.Event.ReadHorizonUpdate -> refreshChatsDebounced()
                         is TrouterClient.Event.Connected -> onTrouterConnected()
                         is TrouterClient.Event.Typing -> onTyping(event)
-                        is TrouterClient.Event.Disconnected -> {}
+                        is TrouterClient.Event.CallCallback,
+                        is TrouterClient.Event.IncomingCallPush,
+                        is TrouterClient.Event.Disconnected,
+                        -> {}
                     }
                 }
             }
@@ -641,64 +670,214 @@ class ChatsViewModel
             chatId: String,
             content: String,
             replyTo: ChatMessage? = null,
+            mentions: List<MentionTarget> = emptyList(),
+            attachments: List<PendingChatAttachment> = emptyList(),
         ) {
-            if (content.isBlank() || chatId.isBlank()) return
+            if ((content.isBlank() && attachments.isEmpty()) || chatId.isBlank()) return
 
             val senderObjectId = api.myUserId.value ?: ""
             val senderDisplayName = myDisplayName ?: "You"
 
-            val escapedContent = content.escapeForTeamsHtml()
-
-            val htmlContent =
-                if (replyTo != null) {
-                    val replyName =
-                        (if (replyTo.isFromMe) senderDisplayName else replyTo.senderName)
-                            .replace(WHITESPACE_RUN, " ")
-                            .trim()
-                            .escapeForTeamsHtml()
-                    val preview = replyTo.content.take(200).escapeForTeamsHtml()
-                    "<blockquote itemtype=\"http://schema.skype.com/Reply\">" +
-                        "<strong>$replyName</strong>" +
-                        "<div itemprop=\"preview\">$preview</div>" +
-                        "</blockquote>" +
-                        "<p>$escapedContent</p>"
-                } else {
-                    escapedContent
-                }
-
-            val clientMessageId = Random.nextLong(1, Long.MAX_VALUE).toString()
-            val newMsg =
-                ChatMessage(
-                    id = "$LOCAL_ID_PREFIX$clientMessageId",
-                    clientMessageId = clientMessageId,
-                    content = content,
-                    contentHtml = htmlContent,
-                    senderName = senderDisplayName,
-                    senderId = "me",
-                    senderObjectId = senderObjectId,
-                    timestamp = java.time.LocalDateTime.now(),
-                    isFromMe = true,
-                    replyToName =
-                        replyTo?.let {
-                            if (it.isFromMe) senderDisplayName else it.senderName
-                        },
-                    replyToPreview = replyTo?.content?.take(200),
-                )
-            _messages.value = _messages.value + newMsg
+            if (attachments.isEmpty() && mentions.isEmpty() && replyTo == null) {
+                sendSimpleMessage(chatId, content, senderObjectId, senderDisplayName)
+                return
+            }
 
             viewModelScope.launch {
+                val uploadedImages = mutableListOf<AmsUploadedImage>()
+                val uploadedFiles = mutableListOf<UploadedChatFile>()
+                if (attachments.isNotEmpty()) {
+                    _isUploadingMedia.value = true
+                    try {
+                        for (att in attachments) {
+                            val bytes = readAttachmentBytes(att.uri)
+                            if (att.isImage) {
+                                uploadedImages += chatMediaApi.uploadImage(chatId, att.name, bytes)
+                            } else {
+                                uploadedFiles += chatMediaApi.uploadFile(att.name, bytes)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Attachment upload failed", e)
+                        _error.value = "Upload failed: ${e.message}"
+                        _isUploadingMedia.value = false
+                        return@launch
+                    } finally {
+                        _isUploadingMedia.value = false
+                    }
+                }
+
+                val composed =
+                    ChatMessageComposer.compose(
+                        text = content,
+                        mentions = mentions,
+                        replyTo = replyTo,
+                        senderDisplayName = senderDisplayName,
+                        images = uploadedImages,
+                        files = uploadedFiles,
+                    )
+                val clientMessageId = Random.nextLong(1, Long.MAX_VALUE).toString()
+                val newMsg =
+                    ChatMessage(
+                        id = "$LOCAL_ID_PREFIX$clientMessageId",
+                        clientMessageId = clientMessageId,
+                        content = composed.plainText,
+                        contentHtml = composed.html,
+                        senderName = senderDisplayName,
+                        senderId = "me",
+                        senderObjectId = senderObjectId,
+                        timestamp = java.time.LocalDateTime.now(),
+                        isFromMe = true,
+                        imageUrls = composed.imageUrls,
+                        replyToName =
+                            replyTo?.let {
+                                if (it.isFromMe) senderDisplayName else it.senderName
+                            },
+                        replyToPreview = replyTo?.content?.take(200),
+                    )
+                _messages.value = _messages.value + newMsg
+
                 try {
                     chatRepository.insertLocalMessage(chatId, newMsg)
-                    if (replyTo != null) {
-                        api.sendHtmlMessage(chatId, htmlContent, clientMessageId)
-                    } else {
-                        api.sendTextMessage(chatId, content, clientMessageId)
-                    }
+                    api.sendRichMessage(
+                        conversationId = chatId,
+                        htmlContent = composed.html,
+                        clientMessageId = clientMessageId,
+                        amsReferences = composed.amsReferences,
+                        mentionsJson = composed.mentionsJson,
+                        filesJson = composed.filesJson,
+                    )
                 } catch (e: Exception) {
                     Log.w(TAG, "Send failed, removing optimistic message ${newMsg.id}", e)
                     _messages.value = _messages.value.filterNot { it.id == newMsg.id }
                     _error.value = "Failed to send: ${e.message}"
                 }
             }
+        }
+
+        private fun sendSimpleMessage(
+            chatId: String,
+            content: String,
+            senderObjectId: String,
+            senderDisplayName: String,
+        ) {
+            val escapedContent = content.escapeForTeamsHtml()
+            val clientMessageId = Random.nextLong(1, Long.MAX_VALUE).toString()
+            val newMsg =
+                ChatMessage(
+                    id = "$LOCAL_ID_PREFIX$clientMessageId",
+                    clientMessageId = clientMessageId,
+                    content = content,
+                    contentHtml = escapedContent,
+                    senderName = senderDisplayName,
+                    senderId = "me",
+                    senderObjectId = senderObjectId,
+                    timestamp = java.time.LocalDateTime.now(),
+                    isFromMe = true,
+                )
+            _messages.value = _messages.value + newMsg
+
+            viewModelScope.launch {
+                try {
+                    chatRepository.insertLocalMessage(chatId, newMsg)
+                    api.sendTextMessage(chatId, content, clientMessageId)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Send failed, removing optimistic message ${newMsg.id}", e)
+                    _messages.value = _messages.value.filterNot { it.id == newMsg.id }
+                    _error.value = "Failed to send: ${e.message}"
+                }
+            }
+        }
+
+        fun editMessage(
+            chatId: String,
+            message: ChatMessage,
+            newText: String,
+            mentions: List<MentionTarget> = emptyList(),
+        ) {
+            if (newText.isBlank() || chatId.isBlank() || message.id.startsWith(LOCAL_ID_PREFIX)) return
+            val (html, mentionsArr) = ChatMessageComposer.buildTextAndMentions(newText.trim(), mentions)
+            val previousMessages = _messages.value
+            val updated = message.copy(content = newText.trim(), contentHtml = html)
+            _messages.value = previousMessages.map { if (it.id == message.id) updated else it }
+
+            viewModelScope.launch {
+                try {
+                    chatRepository.updateLocalMessage(chatId, message.id, updated.content, updated.contentHtml)
+                    api.editMessage(chatId, message.id, html, mentionsArr.toString())
+                } catch (e: Exception) {
+                    Log.w(TAG, "Edit message failed", e)
+                    _messages.value = previousMessages
+                    _error.value = "Failed to edit: ${e.message}"
+                }
+            }
+        }
+
+        fun deleteMessage(
+            chatId: String,
+            message: ChatMessage,
+        ) {
+            if (chatId.isBlank() || message.id.startsWith(LOCAL_ID_PREFIX)) return
+            val previousMessages = _messages.value
+            _messages.value = previousMessages.filterNot { it.id == message.id }
+
+            viewModelScope.launch {
+                try {
+                    chatRepository.deleteLocalMessage(chatId, message.id)
+                    api.deleteMessage(chatId, message.id)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Delete message failed", e)
+                    _messages.value = previousMessages
+                    _error.value = "Failed to delete: ${e.message}"
+                }
+            }
+        }
+
+        fun searchMentions(query: String) {
+            val localCandidates = buildLocalMentionCandidates(query)
+            _mentionSuggestions.value = localCandidates
+            mentionSearchJob?.cancel()
+            mentionSearchJob =
+                viewModelScope.launch {
+                    if (query.isNotEmpty()) delay(200)
+                    val remote = chatMediaApi.searchMentionCandidates(query)
+                    val merged =
+                        (localCandidates + remote)
+                            .distinctBy { it.mri }
+                            .take(6)
+                    _mentionSuggestions.value = merged
+                }
+        }
+
+        fun clearMentionSuggestions() {
+            mentionSearchJob?.cancel()
+            _mentionSuggestions.value = emptyList()
+        }
+
+        private fun buildLocalMentionCandidates(query: String): List<MentionTarget> {
+            val q = query.trim()
+            val out = LinkedHashMap<String, MentionTarget>()
+            val currentChat = _selectedChat.value
+            if (currentChat != null && currentChat.isOneOnOne && !currentChat.memberId.isNullOrBlank()) {
+                val mri =
+                    if (currentChat.memberId.startsWith("8:")) currentChat.memberId else "8:orgid:${currentChat.memberId}"
+                out[mri] = MentionTarget(mri = mri, displayName = currentChat.title)
+            }
+            for (msg in _messages.value) {
+                if (msg.isFromMe || msg.senderObjectId.isBlank() || msg.senderName.isBlank()) continue
+                val mri = if (msg.senderObjectId.startsWith("8:")) msg.senderObjectId else "8:orgid:${msg.senderObjectId}"
+                out.putIfAbsent(mri, MentionTarget(mri = mri, displayName = msg.senderName))
+            }
+            return out.values.filter { q.isEmpty() || it.displayName.contains(q, ignoreCase = true) }
+        }
+
+        private suspend fun readAttachmentBytes(uri: Uri): ByteArray =
+            withContext(Dispatchers.IO) {
+                appContext.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    ?: throw IllegalStateException("Could not read selected file")
+            }
+
+        fun clearError() {
+            _error.value = null
         }
     }

@@ -5,10 +5,12 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
 import com.squads.app.auth.AuthManager
+import com.squads.app.calling.CallEngine
 import com.squads.app.data.NetworkMonitor
 import com.squads.app.data.TeamsApiClient
 import com.squads.app.data.calendar.CalendarSyncScheduler
 import com.squads.app.data.db.SquadsDatabase
+import com.squads.app.data.mail.MailSyncScheduler
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -30,6 +32,8 @@ class AuthViewModel
         private val database: SquadsDatabase,
         private val networkMonitor: NetworkMonitor,
         private val calendarSync: CalendarSyncScheduler,
+        private val mailSync: MailSyncScheduler,
+        private val callEngine: CallEngine,
     ) : ViewModel() {
         val isAuthenticated = authManager.isAuthenticated
         val userName = authManager.userName
@@ -74,6 +78,7 @@ class AuthViewModel
                 _isLoggingOut.value = true
                 try {
                     // End the session first: polling stops, so it cannot write chats after the wipe.
+                    callEngine.teardownOnLogout()
                     apiClient.clearAll()
                     authManager.logout()
                     clearStoredData()
@@ -89,9 +94,11 @@ class AuthViewModel
                     val dbJob = async { database.clearAllTables() }
                     val cacheJob = async { imageLoader.diskCache?.clear() }
                     val calendarJob = async { calendarSync.disable() }
+                    val mailJob = async { mailSync.disable() }
                     dbJob.await()
                     cacheJob.await()
                     calendarJob.await()
+                    mailJob.await()
                 }
             }
             imageLoader.memoryCache?.clear()
