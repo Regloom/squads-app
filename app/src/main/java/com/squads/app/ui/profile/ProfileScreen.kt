@@ -103,6 +103,8 @@ fun ProfileScreen(
 
             if (!authViewModel.isDemoMode) {
                 Spacer(Modifier.height(24.dp))
+                PushSettingsSection()
+                Spacer(Modifier.height(24.dp))
                 CalendarSyncSection()
                 Spacer(Modifier.height(24.dp))
                 MailSyncSection()

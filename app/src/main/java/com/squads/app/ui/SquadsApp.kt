@@ -117,6 +117,8 @@ fun SquadsApp(
     authViewModel: AuthViewModel = hiltViewModel(),
     pendingMailId: String? = null,
     onPendingMailConsumed: () -> Unit = {},
+    pendingChatId: String? = null,
+    onPendingChatConsumed: () -> Unit = {},
 ) {
     val isAuthenticated by authViewModel.isAuthenticated.collectAsState()
     val deviceCodeState by authViewModel.deviceCodeState.collectAsState()
@@ -137,6 +139,8 @@ fun SquadsApp(
             authViewModel = authViewModel,
             pendingMailId = pendingMailId,
             onPendingMailConsumed = onPendingMailConsumed,
+            pendingChatId = pendingChatId,
+            onPendingChatConsumed = onPendingChatConsumed,
         )
     }
 }
@@ -146,6 +150,8 @@ private fun MainApp(
     authViewModel: AuthViewModel,
     pendingMailId: String? = null,
     onPendingMailConsumed: () -> Unit = {},
+    pendingChatId: String? = null,
+    onPendingChatConsumed: () -> Unit = {},
 ) {
     val navigationState =
         rememberNavigationState(
@@ -162,6 +168,13 @@ private fun MainApp(
             navigator.navigate(MailList)
             navigator.navigate(MailDetail(mailId = pendingMailId))
             onPendingMailConsumed()
+        }
+    }
+    LaunchedEffect(pendingChatId) {
+        if (!pendingChatId.isNullOrBlank()) {
+            navigator.navigate(ChatsList)
+            navigator.navigate(ChatDetail(chatId = pendingChatId))
+            onPendingChatConsumed()
         }
     }
     val view = LocalView.current

@@ -8,9 +8,14 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import com.squads.app.auth.AuthManager
+import com.squads.app.data.TrouterClient
 import com.squads.app.data.calendar.CalendarSyncScheduler
 import com.squads.app.data.mail.MailNotifier
 import com.squads.app.data.mail.MailSyncScheduler
+import com.squads.app.data.push.ChatNotifier
+import com.squads.app.data.push.PushSettings
+import com.squads.app.data.push.TrouterPushService
 import com.squads.app.ui.SquadsApp
 import com.squads.app.ui.theme.SquadsTheme
 import dagger.hilt.android.AndroidEntryPoint
@@ -23,20 +28,30 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var mailSync: MailSyncScheduler
 
+    @Inject lateinit var trouterClient: TrouterClient
+
+    @Inject lateinit var pushSettings: PushSettings
+
+    @Inject lateinit var authManager: AuthManager
+
     private val pendingMailId = MutableStateFlow<String?>(null)
+    private val pendingChatId = MutableStateFlow<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        extractPendingMailId(intent)
+        extractPendingDeepLinks(intent)
 
         setContent {
             val openMailId by pendingMailId.collectAsState()
+            val openChatId by pendingChatId.collectAsState()
             SquadsTheme {
                 SquadsApp(
                     pendingMailId = openMailId,
                     onPendingMailConsumed = { pendingMailId.value = null },
+                    pendingChatId = openChatId,
+                    onPendingChatConsumed = { pendingChatId.value = null },
                 )
             }
         }
@@ -45,19 +60,32 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        extractPendingMailId(intent)
+        extractPendingDeepLinks(intent)
     }
 
     override fun onStart() {
         super.onStart()
+        trouterClient.setBackgroundMode(false)
         calendarSync.onAppStart()
         mailSync.onAppStart()
+        if (pushSettings.enabled.value && authManager.isAuthenticated.value && !authManager.isDemoMode) {
+            TrouterPushService.start(this)
+        }
     }
 
-    private fun extractPendingMailId(intent: Intent?) {
+    override fun onStop() {
+        super.onStop()
+        trouterClient.setBackgroundMode(true)
+    }
+
+    private fun extractPendingDeepLinks(intent: Intent?) {
         val mailId = intent?.getStringExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
         if (!mailId.isNullOrBlank()) {
             pendingMailId.value = mailId
+        }
+        val chatId = intent?.getStringExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)
+        if (!chatId.isNullOrBlank()) {
+            pendingChatId.value = chatId
         }
     }
 }

@@ -1,6 +1,7 @@
 package com.squads.app.viewmodel
 
 import android.app.Activity
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
@@ -11,7 +12,10 @@ import com.squads.app.data.TeamsApiClient
 import com.squads.app.data.calendar.CalendarSyncScheduler
 import com.squads.app.data.db.SquadsDatabase
 import com.squads.app.data.mail.MailSyncScheduler
+import com.squads.app.data.push.ChatNotifier
+import com.squads.app.data.push.TrouterPushService
 import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -26,6 +30,7 @@ import javax.inject.Inject
 class AuthViewModel
     @Inject
     constructor(
+        @param:ApplicationContext private val appContext: Context,
         private val authManager: AuthManager,
         private val apiClient: TeamsApiClient,
         private val imageLoader: ImageLoader,
@@ -33,6 +38,7 @@ class AuthViewModel
         private val networkMonitor: NetworkMonitor,
         private val calendarSync: CalendarSyncScheduler,
         private val mailSync: MailSyncScheduler,
+        private val chatNotifier: ChatNotifier,
         private val callEngine: CallEngine,
     ) : ViewModel() {
         val isAuthenticated = authManager.isAuthenticated
@@ -79,6 +85,8 @@ class AuthViewModel
                 try {
                     // End the session first: polling stops, so it cannot write chats after the wipe.
                     callEngine.teardownOnLogout()
+                    TrouterPushService.stop(appContext)
+                    chatNotifier.cancelAll()
                     apiClient.clearAll()
                     authManager.logout()
                     clearStoredData()
