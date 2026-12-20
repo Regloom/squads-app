@@ -2,6 +2,7 @@ package com.squads.app.viewmodel
 
 import android.app.Activity
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import coil3.ImageLoader
@@ -9,10 +10,13 @@ import com.squads.app.auth.AuthManager
 import com.squads.app.calling.CallEngine
 import com.squads.app.data.NetworkMonitor
 import com.squads.app.data.TeamsApiClient
+import com.squads.app.data.TeamsTenant
+import com.squads.app.data.TrouterClient
 import com.squads.app.data.calendar.CalendarSyncScheduler
 import com.squads.app.data.db.SquadsDatabase
 import com.squads.app.data.mail.MailSyncScheduler
 import com.squads.app.data.push.ChatNotifier
+import com.squads.app.data.push.PushSettings
 import com.squads.app.data.push.TrouterPushService
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -39,6 +43,8 @@ class AuthViewModel
         private val calendarSync: CalendarSyncScheduler,
         private val mailSync: MailSyncScheduler,
         private val chatNotifier: ChatNotifier,
+        private val trouterClient: TrouterClient,
+        private val pushSettings: PushSettings,
         private val callEngine: CallEngine,
     ) : ViewModel() {
         val isAuthenticated = authManager.isAuthenticated
@@ -46,9 +52,21 @@ class AuthViewModel
         val deviceCodeState = authManager.deviceCodeState
         val isOnline = networkMonitor.isOnline
         val myUserId = apiClient.myUserId
+        val activeTenantId = authManager.activeTenantId
+        val activeTenantName = authManager.activeTenantName
+        val tenantSwitchVersion = authManager.tenantSwitchVersion
 
         private val _isLoggingOut = MutableStateFlow(false)
         val isLoggingOut: StateFlow<Boolean> = _isLoggingOut
+
+        private val _tenants = MutableStateFlow<List<TeamsTenant>>(emptyList())
+        val tenants: StateFlow<List<TeamsTenant>> = _tenants
+
+        private val _isSwitchingTenant = MutableStateFlow(false)
+        val isSwitchingTenant: StateFlow<Boolean> = _isSwitchingTenant
+
+        private val _tenantError = MutableStateFlow<String?>(null)
+        val tenantError: StateFlow<String?> = _tenantError
 
         val isDemoMode: Boolean
             get() = authManager.isDemoMode
@@ -74,9 +92,66 @@ class AuthViewModel
             // Wiping here also covers a process killed before that wipe finished.
             viewModelScope.launch {
                 isAuthenticated.collectLatest { authenticated ->
-                    if (!authenticated && !_isLoggingOut.value) clearStoredData()
+                    if (!authenticated && !_isLoggingOut.value) {
+                        _tenants.value = emptyList()
+                        clearStoredData()
+                    } else if (authenticated) {
+                        loadTenants()
+                    }
                 }
             }
+        }
+
+        fun loadTenants() {
+            viewModelScope.launch {
+                try {
+                    val list = apiClient.listTenants()
+                    _tenants.value = list
+                    // Fill in home org name on first load if not yet stored
+                    if (activeTenantName.value == null && activeTenantId.value == null) {
+                        val home = list.firstOrNull { !it.isGuest }
+                        if (home != null) {
+                            authManager.updateActiveTenantName(home.name)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.w("AuthViewModel", "Failed to load tenants: ${e.message}")
+                }
+            }
+        }
+
+        fun switchTenant(tenant: TeamsTenant) {
+            val targetId = if (tenant.isGuest) tenant.id else null
+            if (targetId == activeTenantId.value || _isSwitchingTenant.value) return
+            viewModelScope.launch {
+                _isSwitchingTenant.value = true
+                _tenantError.value = null
+                try {
+                    // Verify token exchange for the target tenant before clearing current data.
+                    apiClient.verifyTenantAccess(targetId)
+                    callEngine.teardownOnLogout()
+                    trouterClient.stop()
+                    chatNotifier.cancelAll()
+                    apiClient.clearForTenantSwitch()
+                    withContext(Dispatchers.IO) {
+                        database.clearAllTables()
+                    }
+                    imageLoader.memoryCache?.clear()
+                    authManager.setActiveTenant(targetId, tenant.name)
+                    if (pushSettings.enabled.value && !authManager.isDemoMode) {
+                        TrouterPushService.start(appContext)
+                    }
+                } catch (e: Exception) {
+                    Log.w("AuthViewModel", "Switch tenant failed: ${e.message}")
+                    _tenantError.value = e.message ?: "Could not switch organization"
+                } finally {
+                    _isSwitchingTenant.value = false
+                }
+            }
+        }
+
+        fun clearTenantError() {
+            _tenantError.value = null
         }
 
         fun logout() {
