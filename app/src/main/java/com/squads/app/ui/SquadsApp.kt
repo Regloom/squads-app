@@ -180,6 +180,7 @@ private fun MainApp(
     val callViewModel: CallViewModel = hiltViewModel()
     val tenants by authViewModel.tenants.collectAsState()
     val activeTenantId by authViewModel.activeTenantId.collectAsState()
+    val homeTenantId by authViewModel.homeTenantId.collectAsState()
     val activeTenantName by authViewModel.activeTenantName.collectAsState()
     var showTenantSwitcher by remember { mutableStateOf(false) }
     val withMicPermission = rememberAudioPermissionRunner()
@@ -475,6 +476,7 @@ private fun MainApp(
                 TenantSwitcherSheet(
                     tenants = tenants,
                     activeTenantId = activeTenantId,
+                    homeTenantId = homeTenantId,
                     onSelect = { tenant -> authViewModel.switchTenant(tenant) },
                     onDismiss = { showTenantSwitcher = false },
                 )
