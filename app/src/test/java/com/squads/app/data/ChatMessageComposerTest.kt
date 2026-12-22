@@ -1,6 +1,7 @@
 package com.squads.app.data
 
 import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -33,6 +34,8 @@ class ChatMessageComposerTest {
                 objectId = "0-weu-d1-abc123",
                 url = "https://eu-prod.asyncgw.teams.microsoft.com/v1/objects/0-weu-d1-abc123/views/imgpsh_fullsize",
                 filename = "screenshot.png",
+                width = 1920,
+                height = 1080,
             )
         val composed = ChatMessageComposer.compose(text = "Check this", images = listOf(img))
         assertEquals(listOf("0-weu-d1-abc123"), composed.amsReferences)
@@ -41,6 +44,7 @@ class ChatMessageComposerTest {
         assertTrue(composed.html.contains("itemtype=\"http://schema.skype.com/AMSImage\""))
         assertTrue(composed.html.contains("itemid=\"0-weu-d1-abc123\""))
         assertEquals("Check this [Image]", composed.plainText)
+        assertTrue(composed.html.contains("width=\"1920\" height=\"1080\""))
     }
 
     @Test
@@ -65,5 +69,33 @@ class ChatMessageComposerTest {
         assertEquals(file.shareUrl, entry.getString("objectUrl"))
         assertTrue(composed.html.contains("href=\"${file.shareUrl}\""))
         assertEquals("[File: report.pdf]", composed.plainText)
+    }
+
+    @Test
+    fun `policy flag with multiple files leaves the clean file accessible`() {
+        val files =
+            JSONArray()
+                .put(JSONObject().put("fileName", "good.pdf").put("objectUrl", "https://example.org/good.pdf"))
+                .put(JSONObject().put("fileName", "bad.png").put("fileType", "png").put("isMalware", true))
+        val props = JSONObject().put("files", files).put("policy_violation", "blocked")
+        val (plain, html) = ChatMessageComposer.parseNonImageFiles(props)
+        assertTrue(plain.contains("bad.png (blocked by security policy)"))
+        assertTrue(html.contains("href=\"https://example.org/good.pdf\""))
+    }
+
+    @Test
+    fun `escaped SharePoint links are not repeated`() {
+        val file = JSONObject().put("objectUrl", "https://example.org/file?a=1&b=2")
+        val props = JSONObject().put("files", JSONArray().put(file))
+        val html = """<a href="https://example.org/file?a=1&amp;b=2">Report</a>"""
+        assertEquals("" to "", ChatMessageComposer.parseNonImageFiles(props, html))
+    }
+
+    @Test
+    fun `blocked image with a preview gets a warning`() {
+        val file = JSONObject("""{"fileType":"png","state":"blocked","filePreview":{"previewUrl":"https://example.org/p"}}""")
+        val props = JSONObject().put("files", JSONArray().put(file))
+        assertTrue(ChatMessageComposer.isBlockedFile(file, props, 1))
+        assertTrue(ChatMessageComposer.parseNonImageFiles(props).first.contains("blocked by security policy"))
     }
 }

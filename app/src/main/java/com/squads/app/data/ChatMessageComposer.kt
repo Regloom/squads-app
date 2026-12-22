@@ -2,6 +2,7 @@ package com.squads.app.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import org.jsoup.Jsoup
 import java.net.URI
 
 data class MentionTarget(
@@ -13,6 +14,8 @@ data class AmsUploadedImage(
     val objectId: String,
     val url: String,
     val filename: String,
+    val width: Int,
+    val height: Int,
 )
 
 data class UploadedChatFile(
@@ -77,7 +80,7 @@ object ChatMessageComposer {
             val safeAlt = img.filename.escapeForTeamsHtml()
             htmlParts +=
                 "<p><img itemscope=\"\" itemtype=\"http://schema.skype.com/AMSImage\" " +
-                "src=\"$safeUrl\" itemid=\"$safeId\" alt=\"$safeAlt\"></p>"
+                "src=\"$safeUrl\" itemid=\"$safeId\" width=\"${img.width}\" height=\"${img.height}\" alt=\"$safeAlt\"></p>"
         }
 
         val filesArray = JSONArray()
@@ -169,11 +172,6 @@ object ChatMessageComposer {
         val filesStr = properties.optString("files", "")
         if (filesStr.isBlank() || filesStr == "[]") return "" to ""
 
-        val hasPolicyViolation =
-            !properties.isNull("policy_violation") &&
-                properties.optString("policy_violation", "").isNotBlank() &&
-                properties.optString("policy_violation", "") != "null"
-
         val files =
             try {
                 JSONArray(filesStr)
@@ -183,6 +181,13 @@ object ChatMessageComposer {
 
         val plainParts = mutableListOf<String>()
         val htmlParts = mutableListOf<String>()
+        val links by lazy {
+            Jsoup
+                .parse(existingHtml)
+                .select("a[href]")
+                .map { it.attr("href") }
+                .toSet()
+        }
 
         for (i in 0 until files.length()) {
             val file = files.optJSONObject(i) ?: continue
@@ -192,14 +197,8 @@ object ChatMessageComposer {
                     .optString("fileName", "")
                     .ifBlank { file.optString("title", "") }
                     .ifBlank { "Attachment" }
-            val state = file.optString("state", "").lowercase()
             val fileInfo = file.optJSONObject("fileInfo")
-            val isBlocked =
-                state in BLOCKED_FILE_STATES ||
-                    file.optBoolean("isMalware", false) ||
-                    fileInfo?.optBoolean("isMalware", false) == true ||
-                    !file.isNull("malware") ||
-                    hasPolicyViolation
+            val isBlocked = isBlockedFile(file, properties, files.length())
 
             if (fileType in IMAGE_FILE_TYPES && !isBlocked) continue
 
@@ -209,7 +208,7 @@ object ChatMessageComposer {
                     .ifBlank { fileInfo?.optString("shareUrl", "").orEmpty() }
                     .ifBlank { fileInfo?.optString("fileUrl", "").orEmpty() }
 
-            if (!isBlocked && objectUrl.isNotBlank() && existingHtml.contains(objectUrl)) continue
+            if (!isBlocked && objectUrl.isNotBlank() && objectUrl in links) continue
 
             val safeName = fileName.escapeForTeamsHtml()
             if (isBlocked) {
@@ -227,6 +226,17 @@ object ChatMessageComposer {
 
         return plainParts.joinToString("\n") to htmlParts.joinToString("")
     }
+
+    internal fun isBlockedFile(
+        file: JSONObject,
+        properties: JSONObject,
+        count: Int,
+    ): Boolean =
+        file.optString("state").lowercase() in BLOCKED_FILE_STATES ||
+            file.optBoolean("isMalware") ||
+            file.optJSONObject("fileInfo")?.optBoolean("isMalware") == true ||
+            !file.isNull("malware") ||
+            (count == 1 && properties.optString("policy_violation").let { it.isNotBlank() && it != "null" && it != "false" })
 
     private fun isBoundaryAfter(
         text: String,

@@ -26,11 +26,6 @@ class MailApi
             }
         }
 
-        suspend fun getMail(
-            limit: Int = 25,
-            folderId: String? = null,
-        ): List<MailMessage> = getMailPage(limit = limit, folderId = folderId).messages
-
         suspend fun getMailPage(
             limit: Int = 25,
             folderId: String? = null,
@@ -87,7 +82,7 @@ class MailApi
         ): ByteArray {
             if (api.isDemoMode) return "Demo attachment content".toByteArray()
             val url = "$GRAPH_BASE/me/messages/$messageId/attachments/$attachmentId/\$value"
-            return api.graphGetBytes(url)
+            return api.graphRequest("GET", url)
         }
 
         suspend fun setRead(
@@ -99,7 +94,7 @@ class MailApi
                 return
             }
             val payload = JSONObject().put("isRead", isRead).toString()
-            api.graphPatch("$GRAPH_BASE/me/messages/$messageId", payload)
+            api.graphRequest("PATCH", "$GRAPH_BASE/me/messages/$messageId", payload)
         }
 
         suspend fun setFlagged(
@@ -112,7 +107,7 @@ class MailApi
             }
             val flagStatus = if (isFlagged) "flagged" else "notFlagged"
             val payload = JSONObject().put("flag", JSONObject().put("flagStatus", flagStatus)).toString()
-            api.graphPatch("$GRAPH_BASE/me/messages/$messageId", payload)
+            api.graphRequest("PATCH", "$GRAPH_BASE/me/messages/$messageId", payload)
         }
 
         suspend fun deleteMessage(messageId: String) {
@@ -120,7 +115,7 @@ class MailApi
                 api.mockRepository.deleteMail(messageId)
                 return
             }
-            api.graphDelete("$GRAPH_BASE/me/messages/$messageId")
+            api.graphRequest("DELETE", "$GRAPH_BASE/me/messages/$messageId")
         }
 
         suspend fun moveMessage(
@@ -162,7 +157,7 @@ class MailApi
                 return api.mockRepository.updateDraft(draftId, to, cc, bcc, subject, bodyHtml)
             }
             val payload = buildDraftPayload(to, cc, bcc, subject, bodyHtml)
-            val response = api.graphPatch("$GRAPH_BASE/me/messages/$draftId", payload)
+            val response = api.graphRequest("PATCH", "$GRAPH_BASE/me/messages/$draftId", payload).decodeToString()
             return parseMailMessage(JSONObject(response))
         }
 
@@ -303,15 +298,20 @@ class MailApi
             }
         }
 
-        suspend fun getInboxFolderId(): String? {
-            if (api.isDemoMode) return "inbox"
-            return try {
-                val json = JSONObject(api.graphGet("$GRAPH_BASE/me/mailFolders/inbox?\$select=id"))
-                json.optString("id").ifEmpty { null }
+        suspend fun wellKnownFolderId(name: String): String {
+            if (api.isDemoMode) return name
+            val json = JSONObject(api.graphGet("$GRAPH_BASE/me/mailFolders/$name?\$select=id"))
+            return json.getString("id").also { require(it.isNotBlank()) }
+        }
+
+        suspend fun getInboxFolderId(): String? =
+            try {
+                wellKnownFolderId("inbox")
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
             } catch (_: Exception) {
                 null
             }
-        }
 
         suspend fun getGraphToken(): String? = api.getHomeGraphToken()
 
@@ -365,6 +365,7 @@ class MailApi
                 val fileAttachments = mutableListOf<MailAttachment>()
 
                 for (att in attachmentsArr.objects()) {
+                    if (!isFileAttachment(att)) continue
                     val isInline = att.optBoolean("isInline", false)
                     val id = att.optString("id", "")
                     val name = att.optString("name", "attachment")
@@ -466,6 +467,9 @@ class MailApi
                     "<div>$escaped</div><br/>$quotedHtml"
                 }
             }
+
+            internal fun isFileAttachment(attachment: JSONObject): Boolean =
+                attachment.optString("@odata.type") == "#microsoft.graph.fileAttachment"
 
             // Null when nothing is left to search. Quotes and backslashes are dropped:
             // the whole term sits inside one pair of quotes.

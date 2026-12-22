@@ -89,7 +89,7 @@ class CalendarApi
 
         suspend fun deleteEvent(eventId: String) {
             if (api.isDemoMode) return
-            api.graphDelete("${GRAPH_PREFIX}v1.0/me/events/$eventId")
+            api.graphRequest("DELETE", "${GRAPH_PREFIX}v1.0/me/events/$eventId")
         }
 
         /**

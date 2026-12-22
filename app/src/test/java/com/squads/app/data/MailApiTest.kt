@@ -9,6 +9,49 @@ import org.junit.jupiter.api.Test
 
 class MailApiTest {
     @Test
+    fun `reply all preserves Graph recipients and quoted body when updating a draft`() {
+        val draft =
+            MailApi.parseMailMessage(
+                JSONObject(
+                    """{
+                    "id":"draft1","isDraft":true,"subject":"Re: Review",
+                    "toRecipients":[{"emailAddress":{"address":"alice@example.org"}}],
+                    "ccRecipients":[{"emailAddress":{"address":"bob@example.org"}}],
+                    "body":{"contentType":"html","content":"<blockquote>Original</blockquote>"}
+                }""",
+                ),
+            )
+        val payload =
+            JSONObject(
+                MailApi.buildDraftPayload(
+                    draft.toRecipients,
+                    draft.ccRecipients,
+                    draft.bccRecipients,
+                    draft.subject,
+                    MailApi.combineBodyWithQuote("A & B", draft.body),
+                ),
+            )
+        assertEquals(
+            "alice@example.org",
+            payload
+                .getJSONArray("toRecipients")
+                .getJSONObject(0)
+                .getJSONObject("emailAddress")
+                .getString("address"),
+        )
+        assertEquals(
+            "bob@example.org",
+            payload
+                .getJSONArray("ccRecipients")
+                .getJSONObject(0)
+                .getJSONObject("emailAddress")
+                .getString("address"),
+        )
+        assertEquals(0, payload.getJSONArray("bccRecipients").length())
+        assertEquals("<div>A &amp; B</div><br/><blockquote>Original</blockquote>", payload.getJSONObject("body").getString("content"))
+    }
+
+    @Test
     fun `buildDraftPayload serializes recipients subject and HTML body`() {
         val raw =
             MailApi.buildDraftPayload(
@@ -82,6 +125,7 @@ class MailApiTest {
                         .put(
                             JSONObject()
                                 .put("id", "inline1")
+                                .put("@odata.type", "#microsoft.graph.fileAttachment")
                                 .put("name", "logo.png")
                                 .put("contentType", "image/png")
                                 .put("isInline", true)
@@ -90,10 +134,15 @@ class MailApiTest {
                         ).put(
                             JSONObject()
                                 .put("id", "file1")
+                                .put("@odata.type", "#microsoft.graph.fileAttachment")
                                 .put("name", "invoice.pdf")
                                 .put("contentType", "application/pdf")
                                 .put("size", 12345L)
                                 .put("isInline", false),
+                        ).put(
+                            JSONObject().put("id", "link").put("@odata.type", "#microsoft.graph.referenceAttachment"),
+                        ).put(
+                            JSONObject().put("id", "mail").put("@odata.type", "#microsoft.graph.itemAttachment"),
                         ),
                 )
 

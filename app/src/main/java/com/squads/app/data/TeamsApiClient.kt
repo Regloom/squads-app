@@ -297,55 +297,10 @@ class TeamsApiClient
             )
         }
 
-        internal suspend fun graphPatch(
+        internal suspend fun graphRequest(
+            method: String,
             url: String,
-            bodyJson: String,
-            headers: Map<String, String> = emptyMap(),
-        ): String =
-            withContext(Dispatchers.IO) {
-                val token = getToken(SCOPE_GRAPH, tenantOverride = null)
-                val requestBody = bodyJson.toRequestBody("application/json".toMediaType())
-                val builder =
-                    Request
-                        .Builder()
-                        .url(url)
-                        .patch(requestBody)
-                        .header("Authorization", "Bearer $token")
-                        .header("User-Agent", USER_AGENT)
-                headers.forEach { (k, v) -> builder.header(k, v) }
-                httpClient.newCall(builder.build()).execute().use { response ->
-                    val responseBody = response.body.string()
-                    if (!response.isSuccessful) {
-                        throw HttpException.fromResponse(response.code, responseBody)
-                    }
-                    responseBody
-                }
-            }
-
-        internal suspend fun graphDelete(
-            url: String,
-            headers: Map<String, String> = emptyMap(),
-        ) = withContext(Dispatchers.IO) {
-            val token = getToken(SCOPE_GRAPH, tenantOverride = null)
-            val builder =
-                Request
-                    .Builder()
-                    .url(url)
-                    .delete()
-                    .header("Authorization", "Bearer $token")
-                    .header("User-Agent", USER_AGENT)
-            headers.forEach { (k, v) -> builder.header(k, v) }
-            httpClient.newCall(builder.build()).execute().use { response ->
-                val responseBody = response.body.string()
-                if (!response.isSuccessful) {
-                    throw HttpException.fromResponse(response.code, responseBody)
-                }
-            }
-        }
-
-        internal suspend fun graphGetBytes(
-            url: String,
-            headers: Map<String, String> = emptyMap(),
+            bodyJson: String? = null,
         ): ByteArray =
             withContext(Dispatchers.IO) {
                 val token = getToken(SCOPE_GRAPH, tenantOverride = null)
@@ -353,9 +308,9 @@ class TeamsApiClient
                     Request
                         .Builder()
                         .url(url)
+                        .method(method, bodyJson?.toRequestBody("application/json".toMediaType()))
                         .header("Authorization", "Bearer $token")
                         .header("User-Agent", USER_AGENT)
-                headers.forEach { (k, v) -> builder.header(k, v) }
                 httpClient.newCall(builder.build()).execute().use { response ->
                     if (!response.isSuccessful) {
                         throw HttpException.fromResponse(response.code, response.body.string())
@@ -1506,7 +1461,11 @@ class TeamsApiClient
                 val files = JSONArray(filesStr)
                 files.objects().mapNotNull { file ->
                     val fileType = file.optString("fileType", "").lowercase()
-                    if (fileType !in IMAGE_FILE_TYPES) return@mapNotNull null
+                    if (fileType !in IMAGE_FILE_TYPES ||
+                        ChatMessageComposer.isBlockedFile(file, properties, files.length())
+                    ) {
+                        return@mapNotNull null
+                    }
                     val preview = file.optJSONObject("filePreview")
                     preview?.optString("previewUrl", "")?.ifEmpty { null }
                 }

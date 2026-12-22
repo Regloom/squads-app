@@ -24,21 +24,12 @@ class MailRepository
             mailDao.observeMailByFolder(folderId).map { entities -> entities.map { it.toDomain() } }
 
         /** Refreshes the first page of [folderId] and returns the next-page link, if any. */
-        suspend fun refreshMail(folderId: String? = null): String? {
-            val page = mailApi.getMailPage(folderId = folderId)
-            val entities = page.messages.map { it.toEntity() }
-            if (folderId != null) {
-                mailDao.replaceMailInFolder(folderId, entities)
-            } else {
-                mailDao.insertMail(entities)
-            }
-            return page.nextLink
-        }
+        suspend fun refreshMail(folderId: String? = null): String? = loadMoreMail(folderId)
 
         /** Appends the next page of messages into Room and returns the following next-page link. */
         suspend fun loadMoreMail(
             folderId: String?,
-            nextLink: String,
+            nextLink: String? = null,
         ): String? {
             val page = mailApi.getMailPage(folderId = folderId, nextLink = nextLink)
             mailDao.insertMail(page.messages.map { it.toEntity() })
@@ -76,15 +67,15 @@ class MailRepository
         }
 
         suspend fun deleteMail(messageId: String) {
-            mailDao.deleteById(messageId)
             mailApi.deleteMessage(messageId)
+            mailDao.deleteById(messageId)
         }
 
         suspend fun moveMail(
             messageId: String,
             destinationFolderId: String,
         ) {
-            mailDao.moveToFolder(messageId, destinationFolderId)
             mailApi.moveMessage(messageId, destinationFolderId)
+            mailDao.deleteById(messageId)
         }
     }

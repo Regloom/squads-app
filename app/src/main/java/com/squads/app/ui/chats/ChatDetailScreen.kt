@@ -140,7 +140,8 @@ fun ChatDetailScreen(
     val typingSenders by viewModel.typingSenders.collectAsState()
     val loadingOlder by viewModel.loadingOlder.collectAsState()
     val hasOlder by viewModel.hasOlder.collectAsState()
-    val isUploadingMedia by viewModel.isUploadingMedia.collectAsState()
+    val uploadingChatIds by viewModel.uploadingChatIds.collectAsState()
+    val isUploadingMedia = chat?.id in uploadingChatIds
     val mentionSuggestions by viewModel.mentionSuggestions.collectAsState()
     val chatError by viewModel.error.collectAsState()
     val context = LocalContext.current

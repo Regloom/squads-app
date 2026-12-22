@@ -8,6 +8,9 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
 import com.squads.app.auth.AuthManager
 import com.squads.app.calling.CallEngine
 import com.squads.app.data.TrouterClient
@@ -21,6 +24,7 @@ import com.squads.app.ui.SquadsApp
 import com.squads.app.ui.theme.SquadsTheme
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 import javax.inject.Inject
 
 @AndroidEntryPoint
@@ -48,6 +52,15 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         if (savedInstanceState == null) {
             extractPendingDeepLinks(intent)
+        }
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.STARTED) {
+                authManager.isAuthenticated.collect { signedIn ->
+                    if (signedIn && pushSettings.enabled.value && !authManager.isDemoMode) {
+                        TrouterPushService.start(this@MainActivity)
+                    }
+                }
+            }
         }
 
         setContent {
@@ -78,9 +91,6 @@ class MainActivity : ComponentActivity() {
         callEngine.setAppInBackground(false)
         calendarSync.onAppStart()
         mailSync.onAppStart()
-        if (pushSettings.enabled.value && authManager.isAuthenticated.value && !authManager.isDemoMode) {
-            TrouterPushService.start(this)
-        }
     }
 
     override fun onStop() {
@@ -91,12 +101,13 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun extractPendingDeepLinks(intent: Intent?) {
-        val mailId = intent?.getStringExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
+        if (intent == null || intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY != 0) return
+        val mailId = intent.getStringExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
         if (!mailId.isNullOrBlank()) {
             pendingMailId.value = mailId
             intent.removeExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
         }
-        val chatId = intent?.getStringExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)
+        val chatId = intent.getStringExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)
         if (!chatId.isNullOrBlank()) {
             pendingChatId.value = chatId
             intent.removeExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)

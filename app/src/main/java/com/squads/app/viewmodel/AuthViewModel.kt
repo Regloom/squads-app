@@ -18,6 +18,7 @@ import com.squads.app.data.mail.MailSyncScheduler
 import com.squads.app.data.push.ChatNotifier
 import com.squads.app.data.push.PushSettings
 import com.squads.app.data.push.TrouterPushService
+import com.squads.app.ui.mail.MailAttachmentHelper
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
@@ -99,6 +100,9 @@ class AuthViewModel
                 isAuthenticated.collectLatest { authenticated ->
                     if (!authenticated && !_isLoggingOut.value) {
                         _tenants.value = emptyList()
+                        callEngine.teardownOnLogout()
+                        TrouterPushService.stop(appContext)
+                        chatNotifier.cancelAll()
                         clearStoredData()
                     } else if (authenticated) {
                         loadTenants()
@@ -199,6 +203,7 @@ class AuthViewModel
             chatNotifier.cancelAll()
             apiClient.clearForTenantSwitch()
             withContext(Dispatchers.IO) {
+                MailAttachmentHelper.clearCache(appContext.cacheDir)
                 database.clearAllTables()
             }
             imageLoader.memoryCache?.clear()
@@ -232,6 +237,7 @@ class AuthViewModel
 
         private suspend fun clearStoredData() {
             withContext(Dispatchers.IO) {
+                MailAttachmentHelper.clearCache(appContext.cacheDir)
                 coroutineScope {
                     val dbJob = async { database.clearAllTables() }
                     val cacheJob = async { imageLoader.diskCache?.clear() }

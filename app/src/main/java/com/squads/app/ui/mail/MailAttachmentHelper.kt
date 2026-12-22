@@ -18,14 +18,28 @@ data class PendingAttachment(
 object MailAttachmentHelper {
     private const val MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024L // 25 MB practical limit
 
+    @Volatile
+    var generation = 0L
+        private set
+
+    @Synchronized
+    fun clearCache(cacheDir: File) {
+        generation++
+        File(cacheDir, "mail_attachments").deleteRecursively()
+    }
+
+    @Synchronized
     fun saveToCacheAndOpen(
         context: Context,
+        downloadGeneration: Long,
         fileName: String,
         contentType: String,
         bytes: ByteArray,
     ): Boolean {
+        // A download started before logout or a tenant switch must not recreate the cache.
+        if (generation != downloadGeneration) return false
         val dir = File(context.cacheDir, "mail_attachments").apply { mkdirs() }
-        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment" }
+        val safeName = fileName.replace(Regex("[^A-Za-z0-9._-]"), "_").trimStart('.').ifBlank { "attachment" }
         val outFile = File(dir, safeName)
         outFile.writeBytes(bytes)
 

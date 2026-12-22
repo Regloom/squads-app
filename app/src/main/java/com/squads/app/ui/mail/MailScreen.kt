@@ -190,9 +190,9 @@ private fun MailListScreen(
     KeepAtTopOnPrepend(listState, messages.firstOrNull()?.id)
 
     // Infinite scroll trigger when nearing the end of loaded messages
-    val shouldLoadMore by remember(hasMore, isLoadingMore) {
+    val shouldLoadMore by remember(hasMore, isLoadingMore, isLoading) {
         derivedStateOf {
-            if (!hasMore || isLoadingMore) return@derivedStateOf false
+            if (!hasMore || isLoadingMore || isLoading) return@derivedStateOf false
             val lastVisible =
                 listState.layoutInfo.visibleItemsInfo
                     .lastOrNull()

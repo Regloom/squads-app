@@ -156,7 +156,7 @@ fun MailComposeScreen(
                             commitPendingInputs()
                             viewModel.sendCompose(context) { onBack() }
                         },
-                        enabled = !state.isSending && !state.isPreparing,
+                        enabled = !state.isSending && !state.isSavingDraft && !state.isPreparing,
                     ) {
                         if (state.isSending) {
                             CircularProgressIndicator(modifier = Modifier.size(20.dp), strokeWidth = 2.dp)

@@ -33,6 +33,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -106,8 +107,8 @@ class ChatsViewModel
         private val _error = MutableStateFlow<String?>(null)
         val error: StateFlow<String?> = _error
 
-        private val _isUploadingMedia = MutableStateFlow(false)
-        val isUploadingMedia: StateFlow<Boolean> = _isUploadingMedia
+        private val imageUploads = MutableStateFlow<Map<String, Job>>(emptyMap())
+        val uploadingChatIds = imageUploads.map { it.keys }.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
         private val _mentionSuggestions = MutableStateFlow<List<MentionTarget>>(emptyList())
         val mentionSuggestions: StateFlow<List<MentionTarget>> = _mentionSuggestions
@@ -228,6 +229,8 @@ class ChatsViewModel
         }
 
         private fun cancelAllJobs() {
+            imageUploads.value.values.forEach { it.cancel() }
+            imageUploads.value = emptyMap()
             chatRefreshes.cancel()
             resetOlderMessages()
             openChatJob?.cancel()
@@ -695,6 +698,7 @@ class ChatsViewModel
             attachments: List<PendingChatAttachment> = emptyList(),
         ) {
             if ((content.isBlank() && attachments.isEmpty()) || chatId.isBlank()) return
+            if (chatId in imageUploads.value) return
 
             val senderObjectId = api.myUserId.value ?: ""
             val senderDisplayName = myDisplayName ?: "You"
@@ -708,23 +712,25 @@ class ChatsViewModel
                 val uploadedImages = mutableListOf<AmsUploadedImage>()
                 val uploadedFiles = mutableListOf<UploadedChatFile>()
                 if (attachments.isNotEmpty()) {
-                    _isUploadingMedia.value = true
+                    val job = checkNotNull(coroutineContext[Job])
+                    imageUploads.value += chatId to job
+                    job.invokeOnCompletion {
+                        if (imageUploads.value[chatId] === job) imageUploads.value -= chatId
+                    }
                     try {
                         for (att in attachments) {
-                            val bytes = readAttachmentBytes(att.uri)
                             if (att.isImage) {
-                                uploadedImages += chatMediaApi.uploadImage(chatId, att.name, bytes)
+                                uploadedImages += chatMediaApi.uploadImage(chatId, att.name, appContext, att.uri)
                             } else {
-                                uploadedFiles += chatMediaApi.uploadFile(att.name, bytes)
+                                uploadedFiles += chatMediaApi.uploadFile(att.name, readAttachmentBytes(att.uri))
                             }
                         }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "Attachment upload failed", e)
                         _error.value = "Upload failed: ${e.message}"
-                        _isUploadingMedia.value = false
                         return@launch
-                    } finally {
-                        _isUploadingMedia.value = false
                     }
                 }
 
@@ -756,7 +762,7 @@ class ChatsViewModel
                             },
                         replyToPreview = replyTo?.content?.take(200),
                     )
-                _messages.value = _messages.value + newMsg
+                if (_selectedChat.value?.id == chatId) _messages.value = _messages.value + newMsg
 
                 try {
                     chatRepository.insertLocalMessage(chatId, newMsg)
@@ -768,6 +774,8 @@ class ChatsViewModel
                         mentionsJson = composed.mentionsJson,
                         filesJson = composed.filesJson,
                     )
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Send failed, removing optimistic message ${newMsg.id}", e)
                     _messages.value = _messages.value.filterNot { it.id == newMsg.id }

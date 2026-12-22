@@ -295,7 +295,7 @@ private fun EventCard(
     val responseColor =
         when (event.responseStatus) {
             "accepted" -> Color(0xFF107C10)
-            "tentative" -> Color(0xFFFFB900)
+            EventResponse.TENTATIVE.statusValue -> Color(0xFFFFB900)
             "declined" -> Color(0xFFD13438)
             else -> MaterialTheme.colorScheme.outline
         }
@@ -433,7 +433,7 @@ private fun EventDetailSheet(
                     label = { Text("Accept") },
                 )
                 FilterChip(
-                    selected = event.responseStatus == "tentative",
+                    selected = event.responseStatus == EventResponse.TENTATIVE.statusValue,
                     enabled = !isResponding,
                     onClick = { onRespond(EventResponse.TENTATIVE) },
                     leadingIcon = {
@@ -472,7 +472,7 @@ private fun EventDetailSheet(
                                 .background(
                                     when (attendee.response) {
                                         "accepted" -> Color(0xFF107C10)
-                                        "tentative" -> Color(0xFFFFB900)
+                                        EventResponse.TENTATIVE.statusValue -> Color(0xFFFFB900)
                                         "declined" -> Color(0xFFD13438)
                                         else -> Color.Gray
                                     },
