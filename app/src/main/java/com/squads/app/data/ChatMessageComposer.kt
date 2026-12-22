@@ -39,6 +39,8 @@ data class ComposedChatMessage(
  */
 object ChatMessageComposer {
     private val WHITESPACE_RUN = Regex("\\s+")
+    private val IMAGE_FILE_TYPES = setOf("png", "jpg", "jpeg", "gif", "bmp", "webp", "svg")
+    private val BLOCKED_FILE_STATES = setOf("blocked", "malware", "malicious", "infected", "quarantined")
 
     fun compose(
         text: String,
@@ -152,6 +154,78 @@ object ChatMessageComposer {
         }
 
         return result.toString() to mentionsArray
+    }
+
+    /**
+     * Extracts non-image file attachments (and security-blocked/malicious file notices)
+     * from Teams message `properties.files` so file-only messages and blocked files
+     * are visible in the chat instead of being dropped.
+     */
+    fun parseNonImageFiles(
+        properties: JSONObject?,
+        existingHtml: String = "",
+    ): Pair<String, String> {
+        if (properties == null) return "" to ""
+        val filesStr = properties.optString("files", "")
+        if (filesStr.isBlank() || filesStr == "[]") return "" to ""
+
+        val hasPolicyViolation =
+            !properties.isNull("policy_violation") &&
+                properties.optString("policy_violation", "").isNotBlank() &&
+                properties.optString("policy_violation", "") != "null"
+
+        val files =
+            try {
+                JSONArray(filesStr)
+            } catch (_: Exception) {
+                return "" to ""
+            }
+
+        val plainParts = mutableListOf<String>()
+        val htmlParts = mutableListOf<String>()
+
+        for (i in 0 until files.length()) {
+            val file = files.optJSONObject(i) ?: continue
+            val fileType = file.optString("fileType", "").lowercase()
+            val fileName =
+                file
+                    .optString("fileName", "")
+                    .ifBlank { file.optString("title", "") }
+                    .ifBlank { "Attachment" }
+            val state = file.optString("state", "").lowercase()
+            val fileInfo = file.optJSONObject("fileInfo")
+            val isBlocked =
+                state in BLOCKED_FILE_STATES ||
+                    file.optBoolean("isMalware", false) ||
+                    fileInfo?.optBoolean("isMalware", false) == true ||
+                    !file.isNull("malware") ||
+                    hasPolicyViolation
+
+            if (fileType in IMAGE_FILE_TYPES && !isBlocked) continue
+
+            val objectUrl =
+                file
+                    .optString("objectUrl", "")
+                    .ifBlank { fileInfo?.optString("shareUrl", "").orEmpty() }
+                    .ifBlank { fileInfo?.optString("fileUrl", "").orEmpty() }
+
+            if (!isBlocked && objectUrl.isNotBlank() && existingHtml.contains(objectUrl)) continue
+
+            val safeName = fileName.escapeForTeamsHtml()
+            if (isBlocked) {
+                plainParts += "⚠ $fileName (blocked by security policy)"
+                htmlParts += "<p><strong>⚠ $safeName</strong> <em>(blocked by security policy)</em></p>"
+            } else if (objectUrl.isNotBlank()) {
+                val safeUrl = objectUrl.escapeForTeamsHtml()
+                plainParts += "📎 $fileName"
+                htmlParts += "<p>📎 <a href=\"$safeUrl\">$safeName</a></p>"
+            } else {
+                plainParts += "📎 $fileName"
+                htmlParts += "<p>📎 $safeName</p>"
+            }
+        }
+
+        return plainParts.joinToString("\n") to htmlParts.joinToString("")
     }
 
     private fun isBoundaryAfter(

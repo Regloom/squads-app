@@ -275,6 +275,13 @@ class TeamsApiClient
             headers: Map<String, String> = emptyMap(),
         ) = authenticatedGet(path, SCOPE_GRAPH, headers, tenantOverride = null)
 
+        internal suspend fun activeGraphGet(
+            path: String,
+            headers: Map<String, String> = emptyMap(),
+        ) = authenticatedGet(path, SCOPE_GRAPH, headers)
+
+        internal suspend fun getHomeGraphToken(): String? = if (isDemoMode) null else getToken(SCOPE_GRAPH, tenantOverride = null)
+
         internal suspend fun graphPost(
             url: String,
             bodyJson: String = "",
@@ -383,6 +390,23 @@ class TeamsApiClient
 
         /** IC3 token for Trouter auth + registrar + calling signaling/relay. */
         suspend fun getIc3Token(): String = getToken(SCOPE_IC3)
+
+        suspend fun resolveCurrentUserId(): String? {
+            _myUserId.value?.takeIf { it.isNotBlank() }?.let { return it }
+            if (isDemoMode) return null
+            if (authManager.activeTenantId.value != null) {
+                authManager.activeTenantUserId.value?.takeIf { it.isNotBlank() }?.let { id ->
+                    _myUserId.value = id
+                    return id
+                }
+            }
+            val oid =
+                runCatching { extractClaimFromJwt(getIc3Token(), "oid") }
+                    .getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+            if (oid != null) _myUserId.value = oid
+            return oid
+        }
 
         /** Spaces token for Teams authz discovery. */
         suspend fun getSpacesToken(): String = getToken(SCOPE_SPACES)
@@ -1135,17 +1159,25 @@ class TeamsApiClient
                 .mapNotNull { m ->
                     val rawHtml = m.contentHtml()
                     val parsed = HtmlParser.parseMessage(rawHtml)
-                    val fileImageUrls = parseFileAttachmentImages(m.optJSONObject("properties"))
+                    val props = m.optJSONObject("properties")
+                    val fileImageUrls = parseFileAttachmentImages(props)
+                    val (filePlain, fileHtml) = ChatMessageComposer.parseNonImageFiles(props, rawHtml)
+                    val combinedText =
+                        listOf(parsed.text, filePlain)
+                            .filter { it.isNotBlank() }
+                            .joinToString("\n")
+                    val combinedHtml =
+                        if (fileHtml.isNotEmpty()) rawHtml + fileHtml else rawHtml
                     val allImageUrls = parsed.imageUrls + fileImageUrls
-                    if (parsed.text.isBlank() && allImageUrls.isEmpty()) return@mapNotNull null
+                    if (combinedText.isBlank() && allImageUrls.isEmpty()) return@mapNotNull null
 
                     val senderMri = stripSenderUrl(m.str("from"))
                     val senderObjId = senderMri.mriToObjectId()
 
                     ChatMessage(
                         id = m.optString("id", ""),
-                        content = parsed.text,
-                        contentHtml = rawHtml,
+                        content = combinedText,
+                        contentHtml = combinedHtml,
                         senderName = m.str("imdisplayname", "Unknown"),
                         senderId = senderMri,
                         senderObjectId = senderObjId,

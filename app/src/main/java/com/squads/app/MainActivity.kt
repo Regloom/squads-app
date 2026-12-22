@@ -37,6 +37,8 @@ class MainActivity : ComponentActivity() {
 
     @Inject lateinit var callEngine: CallEngine
 
+    @Inject lateinit var chatNotifier: ChatNotifier
+
     private val pendingMailId = MutableStateFlow<String?>(null)
     private val pendingChatId = MutableStateFlow<String?>(null)
 
@@ -44,7 +46,9 @@ class MainActivity : ComponentActivity() {
         installSplashScreen()
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        extractPendingDeepLinks(intent)
+        if (savedInstanceState == null) {
+            extractPendingDeepLinks(intent)
+        }
 
         setContent {
             val openMailId by pendingMailId.collectAsState()
@@ -68,6 +72,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        chatNotifier.isAppInForeground = true
+        chatNotifier.activeChatId?.let { chatNotifier.cancelForChat(it) }
         trouterClient.setBackgroundMode(false)
         callEngine.setAppInBackground(false)
         calendarSync.onAppStart()
@@ -79,6 +85,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStop() {
         super.onStop()
+        chatNotifier.isAppInForeground = false
         trouterClient.setBackgroundMode(true)
         callEngine.setAppInBackground(true)
     }
@@ -87,10 +94,12 @@ class MainActivity : ComponentActivity() {
         val mailId = intent?.getStringExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
         if (!mailId.isNullOrBlank()) {
             pendingMailId.value = mailId
+            intent.removeExtra(MailNotifier.EXTRA_OPEN_MAIL_ID)
         }
         val chatId = intent?.getStringExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)
         if (!chatId.isNullOrBlank()) {
             pendingChatId.value = chatId
+            intent.removeExtra(ChatNotifier.EXTRA_OPEN_CHAT_ID)
         }
     }
 }

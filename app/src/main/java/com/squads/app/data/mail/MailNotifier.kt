@@ -86,6 +86,13 @@ class MailNotifier
             }
         }
 
+        fun cancelAll() {
+            val manager = context.getSystemService(NotificationManager::class.java) ?: return
+            manager.activeNotifications
+                .filter { it.notification.channelId == CHANNEL_ID }
+                .forEach { manager.cancel(it.tag, it.id) }
+        }
+
         companion object {
             const val CHANNEL_ID = "mail_notifications"
             const val ACTION_OPEN_MAIL = "com.squads.app.ACTION_OPEN_MAIL"

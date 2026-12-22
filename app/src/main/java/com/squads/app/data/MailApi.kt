@@ -313,7 +313,7 @@ class MailApi
             }
         }
 
-        suspend fun getGraphToken(): String? = api.getTokenForUrl("https://graph.microsoft.com")
+        suspend fun getGraphToken(): String? = api.getHomeGraphToken()
 
         companion object {
             private const val GRAPH_BASE = "https://graph.microsoft.com/v1.0"

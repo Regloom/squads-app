@@ -58,6 +58,7 @@ class MailSyncScheduler
         fun disable() {
             workManager.cancelUniqueWork(PERIODIC_WORK)
             workManager.cancelUniqueWork(ONE_TIME_WORK)
+            notifier.cancelAll()
             settings.clear()
         }
 

@@ -183,7 +183,7 @@ class ChatMediaApi
                         } else {
                             "https://graph.microsoft.com/v1.0/me/people?\$search=${Uri.encode("\"$q\"")}&\$top=8&\$select=id,displayName"
                         }
-                    parsePeopleMentions(api.graphGet(url))
+                    parsePeopleMentions(api.activeGraphGet(url))
                 }.getOrDefault(emptyList())
             if (people.isNotEmpty() || q.isEmpty()) return people
 
@@ -193,7 +193,7 @@ class ChatMediaApi
                     "https://graph.microsoft.com/v1.0/users?\$filter=${Uri.encode(
                         "startswith(displayName,'$escaped')",
                     )}&\$top=8&\$select=id,displayName"
-                parsePeopleMentions(api.graphGet(url))
+                parsePeopleMentions(api.activeGraphGet(url))
             }.getOrDefault(emptyList())
         }
 

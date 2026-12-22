@@ -188,15 +188,13 @@ private fun MainApp(
 
     LaunchedEffect(pendingMailId) {
         if (!pendingMailId.isNullOrBlank()) {
-            navigator.navigate(MailList)
-            navigator.navigate(MailDetail(mailId = pendingMailId))
+            navigator.openInTab(MailList, MailDetail(mailId = pendingMailId))
             onPendingMailConsumed()
         }
     }
     LaunchedEffect(pendingChatId) {
         if (!pendingChatId.isNullOrBlank()) {
-            navigator.navigate(ChatsList)
-            navigator.navigate(ChatDetail(chatId = pendingChatId))
+            navigator.openInTab(ChatsList, ChatDetail(chatId = pendingChatId))
             onPendingChatConsumed()
         }
     }
