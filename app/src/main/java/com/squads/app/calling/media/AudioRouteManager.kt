@@ -6,10 +6,13 @@ import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.util.Log
 import dagger.hilt.android.qualifiers.ApplicationContext
@@ -41,6 +44,8 @@ class AudioRouteManager
         private var focusRequest: AudioFocusRequest? = null
         private var previousMode: Int = AudioManager.MODE_NORMAL
         private var active = false
+        private var defaultSpeakerOnFallback = false
+        private var deviceCallbackRegistered = false
 
         private val _availableRoutes = MutableStateFlow(listOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER))
         val availableRoutes: StateFlow<List<AudioRoute>> = _availableRoutes
@@ -50,6 +55,42 @@ class AudioRouteManager
 
         private val _isNearEar = MutableStateFlow(false)
         val isNearEar: StateFlow<Boolean> = _isNearEar
+
+        private val audioDeviceCallback =
+            object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!active || addedDevices.isNullOrEmpty()) return
+                    val addedRoutes = addedDevices.mapNotNull { deviceTypeToRoute(it.type) }
+                    if (addedRoutes.isEmpty()) return
+                    refreshDevices()
+                    val preferred =
+                        when {
+                            AudioRoute.BLUETOOTH in addedRoutes && AudioRoute.BLUETOOTH in _availableRoutes.value -> AudioRoute.BLUETOOTH
+                            AudioRoute.WIRED in addedRoutes && AudioRoute.WIRED in _availableRoutes.value -> AudioRoute.WIRED
+                            else -> null
+                        }
+                    if (preferred != null && preferred != _activeRoute.value) {
+                        Log.d(TAG, "Auto-switching to newly connected audio route: $preferred")
+                        selectRoute(preferred)
+                    }
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    if (!active || removedDevices.isNullOrEmpty()) return
+                    refreshDevices()
+                    if (_activeRoute.value !in _availableRoutes.value) {
+                        val fallback =
+                            when {
+                                AudioRoute.BLUETOOTH in _availableRoutes.value -> AudioRoute.BLUETOOTH
+                                AudioRoute.WIRED in _availableRoutes.value -> AudioRoute.WIRED
+                                defaultSpeakerOnFallback -> AudioRoute.SPEAKER
+                                else -> AudioRoute.EARPIECE
+                            }
+                        Log.d(TAG, "Active audio route removed; falling back to: $fallback")
+                        selectRoute(fallback)
+                    }
+                }
+            }
 
         private val proximityListener =
             object : SensorEventListener {
@@ -69,6 +110,7 @@ class AudioRouteManager
         fun start(defaultSpeaker: Boolean = false) {
             if (active || audioManager == null) return
             active = true
+            defaultSpeakerOnFallback = defaultSpeaker
             previousMode = audioManager.mode
 
             val attrs =
@@ -87,6 +129,10 @@ class AudioRouteManager
 
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             audioManager.isMicrophoneMute = false
+            if (!deviceCallbackRegistered) {
+                audioManager.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
+                deviceCallbackRegistered = true
+            }
             refreshDevices()
 
             val initial =
@@ -155,6 +201,10 @@ class AudioRouteManager
         fun stop() {
             if (!active || audioManager == null) return
             active = false
+            if (deviceCallbackRegistered) {
+                audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+                deviceCallbackRegistered = false
+            }
             updateProximityWakeLock(enable = false)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.clearCommunicationDevice()
@@ -202,6 +252,16 @@ class AudioRouteManager
                 }
             }
         }
+
+        private fun deviceTypeToRoute(type: Int): AudioRoute? =
+            when (type) {
+                AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> AudioRoute.EARPIECE
+                AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> AudioRoute.SPEAKER
+                AudioDeviceInfo.TYPE_BLUETOOTH_SCO, AudioDeviceInfo.TYPE_BLE_HEADSET -> AudioRoute.BLUETOOTH
+                AudioDeviceInfo.TYPE_WIRED_HEADSET, AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_USB_HEADSET ->
+                    AudioRoute.WIRED
+                else -> null
+            }
 
         private companion object {
             const val TAG = "AudioRoute"

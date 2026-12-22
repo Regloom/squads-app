@@ -9,6 +9,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
 import com.squads.app.auth.AuthManager
+import com.squads.app.calling.CallEngine
 import com.squads.app.data.TrouterClient
 import com.squads.app.data.calendar.CalendarSyncScheduler
 import com.squads.app.data.mail.MailNotifier
@@ -33,6 +34,8 @@ class MainActivity : ComponentActivity() {
     @Inject lateinit var pushSettings: PushSettings
 
     @Inject lateinit var authManager: AuthManager
+
+    @Inject lateinit var callEngine: CallEngine
 
     private val pendingMailId = MutableStateFlow<String?>(null)
     private val pendingChatId = MutableStateFlow<String?>(null)
@@ -66,6 +69,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         trouterClient.setBackgroundMode(false)
+        callEngine.setAppInBackground(false)
         calendarSync.onAppStart()
         mailSync.onAppStart()
         if (pushSettings.enabled.value && authManager.isAuthenticated.value && !authManager.isDemoMode) {
@@ -76,6 +80,7 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         trouterClient.setBackgroundMode(true)
+        callEngine.setAppInBackground(true)
     }
 
     private fun extractPendingDeepLinks(intent: Intent?) {

@@ -4,8 +4,13 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +22,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -39,6 +45,7 @@ import androidx.compose.material.icons.filled.ScreenShare
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
@@ -49,6 +56,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -66,13 +74,17 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.squads.app.calling.CallPhase
 import com.squads.app.calling.CallUiState
 import com.squads.app.calling.media.AudioRoute
+import com.squads.app.calling.media.CallQuality
+import com.squads.app.calling.media.CallStats
 import com.squads.app.calling.media.RemoteVideoStream
 import com.squads.app.calling.signaling.CallParticipant
 import com.squads.app.data.graphProfilePhotoUrl
@@ -82,10 +94,12 @@ import kotlinx.coroutines.delay
 import org.webrtc.EglBase
 import org.webrtc.RendererCommon
 import org.webrtc.VideoTrack
+import kotlin.math.roundToInt
 
 private val CALL_BG = Color(0xFF14161D)
 private val CALL_SURFACE = Color(0xFF232734)
 private val CALL_GREEN = Color(0xFF107C10)
+private val CALL_AMBER = Color(0xFFFFB900)
 private val CALL_RED = Color(0xFFD13438)
 
 @Composable
@@ -317,6 +331,8 @@ private fun ActiveCallScreen(
 
     var showParticipants by remember { mutableStateOf(false) }
     var showAudioPicker by remember { mutableStateOf(false) }
+    var showStats by remember { mutableStateOf(false) }
+    var hudVisible by remember { mutableStateOf(true) }
 
     val activeScreenShare =
         remember(remoteVideoStreams, state.subscribedRemoteMids, state.participants) {
@@ -332,6 +348,26 @@ private fun ActiveCallScreen(
             }
         }
     val hasRemoteVisual = activeScreenShare != null || activeRemoteCameras.isNotEmpty()
+    val keepScreenOn = (hasRemoteVisual || state.isCameraOn) && !state.isNearEar && phase !is CallPhase.Ended
+    val hostView = LocalView.current
+
+    DisposableEffect(hostView, keepScreenOn) {
+        if (keepScreenOn) hostView.keepScreenOn = true
+        onDispose {
+            if (keepScreenOn) hostView.keepScreenOn = false
+        }
+    }
+
+    LaunchedEffect(activeScreenShare != null, hudVisible, showStats) {
+        if (activeScreenShare == null) {
+            hudVisible = true
+        } else if (hudVisible && !showStats) {
+            delay(4_000)
+            hudVisible = false
+        }
+    }
+
+    val controlsVisible = hudVisible || !hasRemoteVisual || phase is CallPhase.Ended
 
     Surface(
         color = CALL_BG,
@@ -339,12 +375,13 @@ private fun ActiveCallScreen(
         modifier = Modifier.fillMaxSize(),
     ) {
         Box(modifier = Modifier.fillMaxSize()) {
-            // Background video stage: screen share (pinch-to-zoom) or remote camera grid
+            // Background video stage: screen share (pinch/double-tap zoom) or remote camera grid
             if (activeScreenShare != null) {
                 val egl = remember { eglContextProvider() }
                 ZoomableScreenShareView(
                     track = activeScreenShare.track,
                     eglContext = egl,
+                    onToggleHud = { hudVisible = !hudVisible },
                     modifier = Modifier.fillMaxSize(),
                 )
             } else if (activeRemoteCameras.isNotEmpty()) {
@@ -352,22 +389,31 @@ private fun ActiveCallScreen(
                 RemoteVideoGrid(
                     streams = activeRemoteCameras,
                     eglContext = egl,
+                    onToggleHud = { hudVisible = !hudVisible },
                     modifier = Modifier.fillMaxSize(),
                 )
             }
 
-            // Local camera PiP preview (top-right)
+            // Draggable local camera PiP preview
             if (localVideoTrack != null && state.isCameraOn && phase !is CallPhase.Ended) {
                 val egl = remember { eglContextProvider() }
+                var pipOffset by remember { mutableStateOf(Offset.Zero) }
                 Box(
                     modifier =
                         Modifier
                             .align(Alignment.TopEnd)
                             .statusBarsPadding()
                             .padding(top = 64.dp, end = 16.dp)
+                            .offset { IntOffset(pipOffset.x.roundToInt(), pipOffset.y.roundToInt()) }
                             .size(width = 112.dp, height = 156.dp)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(Color.Black),
+                            .background(Color.Black)
+                            .pointerInput(Unit) {
+                                detectDragGestures { change, dragAmount ->
+                                    change.consume()
+                                    pipOffset = Offset(pipOffset.x + dragAmount.x, pipOffset.y + dragAmount.y)
+                                }
+                            },
                 ) {
                     VideoRendererView(
                         track = localVideoTrack,
@@ -391,47 +437,78 @@ private fun ActiveCallScreen(
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
                 // Top bar
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
+                AnimatedVisibility(
+                    visible = controlsVisible,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                 ) {
-                    if (phase !is CallPhase.Ended) {
-                        IconButton(onClick = onMinimize) {
-                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
-                        }
-                    } else {
-                        Spacer(Modifier.size(48.dp))
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (activeScreenShare != null) {
-                            Icon(Icons.Default.ScreenShare, contentDescription = null, tint = CALL_GREEN, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("Screen share · $statusText", style = MaterialTheme.typography.labelMedium, color = Color.White)
-                        } else if (phase is CallPhase.Connected && phase.iceConnected) {
-                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(CALL_GREEN))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                if (hasRemoteVisual) "$title · $statusText" else "Connected",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White.copy(alpha = 0.85f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (state.isCameraOn) {
-                            IconButton(onClick = onSwitchCamera) {
-                                Icon(Icons.Default.Cameraswitch, contentDescription = "Switch camera", tint = Color.White)
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            if (phase !is CallPhase.Ended) {
+                                IconButton(onClick = onMinimize) {
+                                    Icon(Icons.Default.KeyboardArrowDown, contentDescription = "Minimize", tint = Color.White)
+                                }
+                            } else {
+                                Spacer(Modifier.size(48.dp))
+                            }
+                            val qualityColor =
+                                when (state.callStats.quality) {
+                                    CallQuality.GOOD -> CALL_GREEN
+                                    CallQuality.FAIR -> CALL_AMBER
+                                    CallQuality.POOR -> CALL_RED
+                                    CallQuality.UNKNOWN -> CALL_GREEN
+                                }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier =
+                                    Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = phase is CallPhase.Connected) { showStats = !showStats }
+                                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                            ) {
+                                if (activeScreenShare != null) {
+                                    Icon(
+                                        Icons.Default.ScreenShare,
+                                        contentDescription = null,
+                                        tint = qualityColor,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Screen share · $statusText", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                                } else if (phase is CallPhase.Connected && phase.iceConnected) {
+                                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(qualityColor))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (hasRemoteVisual) "$title · $statusText" else "Connected",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = Color.White.copy(alpha = 0.85f),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                if (state.isCameraOn) {
+                                    IconButton(onClick = onSwitchCamera) {
+                                        Icon(Icons.Default.Cameraswitch, contentDescription = "Switch camera", tint = Color.White)
+                                    }
+                                }
+                                if (state.participants.isNotEmpty()) {
+                                    IconButton(onClick = { showParticipants = true }) {
+                                        Icon(Icons.Default.Group, contentDescription = "Participants", tint = Color.White)
+                                    }
+                                } else if (!state.isCameraOn) {
+                                    Spacer(Modifier.size(48.dp))
+                                }
                             }
                         }
-                        if (state.participants.isNotEmpty()) {
-                            IconButton(onClick = { showParticipants = true }) {
-                                Icon(Icons.Default.Group, contentDescription = "Participants", tint = Color.White)
-                            }
-                        } else if (!state.isCameraOn) {
-                            Spacer(Modifier.size(48.dp))
+
+                        if (showStats && phase is CallPhase.Connected) {
+                            CallStatsPill(stats = state.callStats)
                         }
                     }
                 }
@@ -473,7 +550,11 @@ private fun ActiveCallScreen(
                 }
 
                 // Bottom call controls
-                if (phase !is CallPhase.Ended) {
+                AnimatedVisibility(
+                    visible = controlsVisible && phase !is CallPhase.Ended,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth().padding(bottom = 24.dp),
                         horizontalArrangement = Arrangement.SpaceEvenly,
@@ -522,7 +603,8 @@ private fun ActiveCallScreen(
                             Text("End", color = Color.White.copy(alpha = 0.85f), style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                } else {
+                }
+                if (phase is CallPhase.Ended) {
                     Spacer(Modifier.height(88.dp))
                 }
             }
@@ -709,19 +791,60 @@ private fun formatDuration(durationMs: Long): String {
 }
 
 @Composable
+private fun CallStatsPill(stats: CallStats) {
+    val parts =
+        buildList {
+            stats.videoCodec?.let { add(it) }
+            if (stats.videoWidth != null && stats.videoHeight != null) {
+                val fps = stats.videoFps?.let { "@${it}fps" } ?: ""
+                add("${stats.videoWidth}×${stats.videoHeight}$fps")
+            }
+            stats.rttMs?.let { add("RTT ${it}ms") }
+            stats.packetLossPct?.let { add("loss $it%") }
+        }
+    if (parts.isEmpty()) return
+    Surface(
+        color = Color.Black.copy(alpha = 0.65f),
+        shape = RoundedCornerShape(10.dp),
+        modifier = Modifier.padding(top = 4.dp),
+    ) {
+        Text(
+            text = parts.joinToString(" · "),
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White.copy(alpha = 0.9f),
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
+        )
+    }
+}
+
+@Composable
 private fun ZoomableScreenShareView(
     track: VideoTrack,
     eglContext: EglBase.Context,
+    onToggleHud: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var scale by remember(track) { mutableFloatStateOf(1f) }
     var offset by remember(track) { mutableStateOf(Offset.Zero) }
+    var firstFrameRendered by remember(track) { mutableStateOf(false) }
 
     Box(
         modifier =
             modifier
                 .background(Color.Black)
                 .pointerInput(track) {
+                    detectTapGestures(
+                        onTap = { onToggleHud() },
+                        onDoubleTap = {
+                            if (scale > 1.2f) {
+                                scale = 1f
+                                offset = Offset.Zero
+                            } else {
+                                scale = 2.5f
+                            }
+                        },
+                    )
+                }.pointerInput(track) {
                     detectTransformGestures { _, pan, zoom, _ ->
                         val nextScale = (scale * zoom).coerceIn(1f, 4f)
                         scale = nextScale
@@ -733,6 +856,7 @@ private fun ZoomableScreenShareView(
             track = track,
             eglContext = eglContext,
             scalingType = RendererCommon.ScalingType.SCALE_ASPECT_FIT,
+            onFirstFrameRendered = { firstFrameRendered = true },
             modifier =
                 Modifier
                     .fillMaxSize()
@@ -743,6 +867,16 @@ private fun ZoomableScreenShareView(
                         translationY = offset.y,
                     ),
         )
+        if (!firstFrameRendered) {
+            Column(
+                modifier = Modifier.align(Alignment.Center),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
+                CircularProgressIndicator(color = Color.White, strokeWidth = 2.dp, modifier = Modifier.size(28.dp))
+                Spacer(Modifier.height(10.dp))
+                Text("Loading screen share…", style = MaterialTheme.typography.bodySmall, color = Color.White.copy(alpha = 0.75f))
+            }
+        }
     }
 }
 
@@ -750,16 +884,21 @@ private fun ZoomableScreenShareView(
 private fun RemoteVideoGrid(
     streams: List<RemoteVideoStream>,
     eglContext: EglBase.Context,
+    onToggleHud: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val tapModifier =
+        Modifier.pointerInput(Unit) {
+            detectTapGestures(onTap = { onToggleHud() })
+        }
     if (streams.size == 1) {
         VideoRendererView(
             track = streams.first().track,
             eglContext = eglContext,
-            modifier = modifier,
+            modifier = modifier.then(tapModifier),
         )
     } else {
-        Column(modifier = modifier.background(Color.Black), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(modifier = modifier.background(Color.Black).then(tapModifier), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             streams.chunked(2).forEach { rowItems ->
                 Row(
                     modifier = Modifier.weight(1f).fillMaxWidth(),

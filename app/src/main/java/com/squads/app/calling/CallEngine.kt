@@ -5,6 +5,7 @@ import android.util.Log
 import com.squads.app.auth.AuthManager
 import com.squads.app.calling.media.AudioRoute
 import com.squads.app.calling.media.AudioRouteManager
+import com.squads.app.calling.media.CallStats
 import com.squads.app.calling.media.PreparedOffer
 import com.squads.app.calling.media.WebRtcCallManager
 import com.squads.app.calling.service.CallForegroundService
@@ -83,6 +84,7 @@ data class CallUiState(
     val availableRoutes: List<AudioRoute> = listOf(AudioRoute.EARPIECE, AudioRoute.SPEAKER),
     val participants: List<CallParticipant> = emptyList(),
     val subscribedRemoteMids: Set<String> = emptySet(),
+    val callStats: CallStats = CallStats(),
 )
 
 @Singleton
@@ -874,13 +876,23 @@ class CallEngine
             }
         }
 
+        fun setAppInBackground(inBackground: Boolean) {
+            if (_uiState.value.isCameraOn) {
+                webRtc.setCameraPaused(inBackground)
+            }
+        }
+
         private fun startStatsLogging() {
             statsJob?.cancel()
             statsJob =
                 scope.launch {
-                    repeat(20) {
+                    while (true) {
                         delay(3_000)
-                        webRtc.logAudioStats()
+                        webRtc.collectStats { stats ->
+                            if (_uiState.value.phase is CallPhase.Connected) {
+                                _uiState.value = _uiState.value.copy(callStats = stats)
+                            }
+                        }
                     }
                 }
         }

@@ -28,6 +28,7 @@ import org.webrtc.MediaStream
 import org.webrtc.MediaStreamTrack
 import org.webrtc.PeerConnection
 import org.webrtc.PeerConnectionFactory
+import org.webrtc.RtpParameters
 import org.webrtc.RtpReceiver
 import org.webrtc.RtpSender
 import org.webrtc.RtpTransceiver
@@ -57,6 +58,23 @@ data class RemoteVideoStream(
     val isScreenShare: Boolean,
 )
 
+enum class CallQuality {
+    UNKNOWN,
+    GOOD,
+    FAIR,
+    POOR,
+}
+
+data class CallStats(
+    val quality: CallQuality = CallQuality.UNKNOWN,
+    val rttMs: Int? = null,
+    val packetLossPct: Int? = null,
+    val videoCodec: String? = null,
+    val videoWidth: Int? = null,
+    val videoHeight: Int? = null,
+    val videoFps: Int? = null,
+)
+
 @Singleton
 class WebRtcCallManager
     @Inject
@@ -81,6 +99,9 @@ class WebRtcCallManager
         private var cameraCapturer: CameraVideoCapturer? = null
         private var surfaceTextureHelper: SurfaceTextureHelper? = null
         private var isFrontCamera = true
+        private var cameraPaused = false
+        private var prevInboundPackets = 0L
+        private var prevInboundLost = 0L
 
         private val gatheredCandidates = CopyOnWriteArrayList<String>()
         private var iceGatheringDone = CompletableDeferred<Unit>()
@@ -428,8 +449,12 @@ class WebRtcCallManager
                                 .getOrNull()
                         if (added != null) {
                             cameraSenderId = runCatching { added.id() }.getOrNull()
+                            configureCameraSenderParameters(added)
                         }
+                    } else if (sender != null) {
+                        configureCameraSenderParameters(sender)
                     }
+                    cameraPaused = false
                     true
                 } catch (e: Exception) {
                     Log.e(TAG, "startCamera failed", e)
@@ -497,8 +522,120 @@ class WebRtcCallManager
             )
         }
 
+        fun setCameraPaused(paused: Boolean) {
+            val capturer = cameraCapturer ?: return
+            if (cameraPaused == paused) return
+            cameraPaused = paused
+            localVideoTrack?.setEnabled(!paused)
+            if (paused) {
+                runCatching { capturer.stopCapture() }
+                    .onFailure { Log.w(TAG, "Pause camera capture failed: ${it.message}") }
+            } else {
+                runCatching { capturer.startCapture(CAMERA_WIDTH, CAMERA_HEIGHT, CAMERA_FPS) }
+                    .onFailure { Log.w(TAG, "Resume camera capture failed: ${it.message}") }
+            }
+        }
+
+        private fun configureCameraSenderParameters(sender: RtpSender) {
+            runCatching {
+                val params = sender.parameters ?: return
+                params.degradationPreference = RtpParameters.DegradationPreference.BALANCED
+                params.encodings?.forEach { encoding ->
+                    encoding.maxBitrateBps = CAMERA_MAX_BITRATE_BPS
+                    encoding.minBitrateBps = CAMERA_MIN_BITRATE_BPS
+                    encoding.maxFramerate = CAMERA_FPS
+                }
+                sender.parameters = params
+            }.onFailure { Log.w(TAG, "configureCameraSenderParameters failed: ${it.message}") }
+        }
+
         fun setMicMuted(muted: Boolean) {
             localAudioTrack?.setEnabled(!muted)
+        }
+
+        fun collectStats(onStats: (CallStats) -> Unit) {
+            val pc = peerConnection ?: return
+            pc.getStats { report ->
+                val stats = report.statsMap.values
+                val activePair =
+                    stats.firstOrNull {
+                        it.type == "candidate-pair" &&
+                            (it.members["nominated"] == true || it.members["state"] == "succeeded") &&
+                            it.members["currentRoundTripTime"] != null
+                    }
+                val rttMs =
+                    (activePair?.members?.get("currentRoundTripTime") as? Number)
+                        ?.toDouble()
+                        ?.times(1000.0)
+                        ?.toInt()
+
+                var totalReceived = 0L
+                var totalLost = 0L
+                var videoWidth: Int? = null
+                var videoHeight: Int? = null
+                var videoFps: Int? = null
+                var videoCodecId: String? = null
+
+                for (s in stats) {
+                    if (s.type != "inbound-rtp") continue
+                    val kind = s.members["kind"]?.toString() ?: s.members["mediaType"]?.toString()
+                    val recv = (s.members["packetsReceived"] as? Number)?.toLong() ?: 0L
+                    val lost = (s.members["packetsLost"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+                    totalReceived += recv
+                    totalLost += lost
+                    if (kind == "video") {
+                        val w = (s.members["frameWidth"] as? Number)?.toInt() ?: 0
+                        val h = (s.members["frameHeight"] as? Number)?.toInt() ?: 0
+                        if (w > 0 && h > 0 && (videoWidth == null || w * h > videoWidth * (videoHeight ?: 0))) {
+                            videoWidth = w
+                            videoHeight = h
+                            videoFps = (s.members["framesPerSecond"] as? Number)?.toInt()
+                            videoCodecId = s.members["codecId"]?.toString()
+                        }
+                    }
+                }
+
+                val deltaRecv = (totalReceived - prevInboundPackets).coerceAtLeast(0L)
+                val deltaLost = (totalLost - prevInboundLost).coerceAtLeast(0L)
+                prevInboundPackets = totalReceived
+                prevInboundLost = totalLost
+                val lossPct =
+                    if (deltaRecv + deltaLost > 0L) {
+                        ((deltaLost * 100L) / (deltaRecv + deltaLost)).toInt()
+                    } else {
+                        0
+                    }
+
+                val codecName =
+                    videoCodecId
+                        ?.let {
+                            report.statsMap[it]
+                                ?.members
+                                ?.get("mimeType")
+                                ?.toString()
+                        }?.substringAfter('/')
+                        ?.uppercase()
+
+                val quality =
+                    when {
+                        rttMs == null && deltaRecv == 0L -> CallQuality.UNKNOWN
+                        (rttMs != null && rttMs > 300) || lossPct >= 8 -> CallQuality.POOR
+                        (rttMs != null && rttMs > 150) || lossPct >= 3 -> CallQuality.FAIR
+                        else -> CallQuality.GOOD
+                    }
+
+                onStats(
+                    CallStats(
+                        quality = quality,
+                        rttMs = rttMs,
+                        packetLossPct = lossPct,
+                        videoCodec = codecName,
+                        videoWidth = videoWidth,
+                        videoHeight = videoHeight,
+                        videoFps = videoFps,
+                    ),
+                )
+            }
         }
 
         fun logAudioStats() {
@@ -549,6 +686,9 @@ class WebRtcCallManager
             cameraMid = null
             shareMid = null
             receiveMids = emptyList()
+            cameraPaused = false
+            prevInboundPackets = 0L
+            prevInboundLost = 0L
 
             try {
                 peerConnection?.close()
@@ -587,6 +727,8 @@ class WebRtcCallManager
             const val CAMERA_WIDTH = 1280
             const val CAMERA_HEIGHT = 720
             const val CAMERA_FPS = 30
+            const val CAMERA_MAX_BITRATE_BPS = 1_200_000
+            const val CAMERA_MIN_BITRATE_BPS = 150_000
         }
     }
 
