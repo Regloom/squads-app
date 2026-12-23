@@ -21,6 +21,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.UnknownHostException
 import java.time.Instant
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -301,6 +302,7 @@ class TeamsApiClient
             method: String,
             url: String,
             bodyJson: String? = null,
+            destination: java.io.OutputStream? = null,
         ): ByteArray =
             withContext(Dispatchers.IO) {
                 val token = getToken(SCOPE_GRAPH, tenantOverride = null)
@@ -315,7 +317,12 @@ class TeamsApiClient
                     if (!response.isSuccessful) {
                         throw HttpException.fromResponse(response.code, response.body.string())
                     }
-                    response.body.bytes()
+                    if (destination == null) {
+                        response.body.bytes()
+                    } else {
+                        response.body.byteStream().copyTo(destination)
+                        ByteArray(0)
+                    }
                 }
             }
 
@@ -1112,37 +1119,39 @@ class TeamsApiClient
                 .objects()
                 .filter { it.str("messagetype") in SHOWN_MESSAGE_TYPES }
                 .mapNotNull { m ->
+                    val props = m.optJSONObject("properties")
+                    if (ChatMessageComposer.isDeleted(props)) return@mapNotNull null
                     val rawHtml = m.contentHtml()
                     val parsed = HtmlParser.parseMessage(rawHtml)
-                    val props = m.optJSONObject("properties")
                     val fileImageUrls = parseFileAttachmentImages(props)
-                    val (filePlain, fileHtml) = ChatMessageComposer.parseNonImageFiles(props, rawHtml)
-                    val combinedText =
-                        listOf(parsed.text, filePlain)
-                            .filter { it.isNotBlank() }
-                            .joinToString("\n")
-                    val combinedHtml =
-                        if (fileHtml.isNotEmpty()) rawHtml + fileHtml else rawHtml
+                    val fileHtml = ChatMessageComposer.parseNonImageFiles(props, rawHtml)
                     val allImageUrls = parsed.imageUrls + fileImageUrls
-                    if (combinedText.isBlank() && allImageUrls.isEmpty()) return@mapNotNull null
+                    if (parsed.text.isBlank() && fileHtml.isEmpty() && allImageUrls.isEmpty()) return@mapNotNull null
 
                     val senderMri = stripSenderUrl(m.str("from"))
                     val senderObjId = senderMri.mriToObjectId()
 
                     ChatMessage(
                         id = m.optString("id", ""),
-                        content = combinedText,
-                        contentHtml = combinedHtml,
+                        content = parsed.text,
+                        contentHtml = rawHtml,
+                        fileNoticesHtml = fileHtml,
                         senderName = m.str("imdisplayname", "Unknown"),
                         senderId = senderMri,
                         senderObjectId = senderObjId,
                         timestamp = parseTimestamp(m.str("composetime").ifEmpty { m.str("originalarrivaltime") }),
                         isFromMe = senderObjId == myUserId,
-                        reactions = parseReactions(m.optJSONObject("properties")?.optJSONArray("emotions")),
+                        reactions = parseReactions(m.optJSONObject("properties")?.optJSONArray("emotions"), myUserId),
                         imageUrls = allImageUrls,
                         replyToName = parsed.replyToName,
                         replyToPreview = parsed.replyToPreview,
                         clientMessageId = m.str("clientmessageid"),
+                        isEdited =
+                            m
+                                .optJSONObject("properties")
+                                ?.str("edittime")
+                                .orEmpty()
+                                .let { it.isNotBlank() && it != "0" },
                     )
                 }.sortedBy { it.timestamp }
                 // Parse each bubble now, on this background thread, so opening the chat does not.
@@ -1248,7 +1257,7 @@ class TeamsApiClient
             }
 
         // Chat service payloads spell the key "messagetype", channel and chat-list ones "messageType".
-        private fun JSONObject.contentHtml(): String {
+        internal fun JSONObject.contentHtml(): String {
             val type = str("messageType").ifEmpty { str("messagetype") }
             // A card we cannot read still shows its fallback text, so its thread or preview is not lost.
             if (type == MEDIA_CARD_TYPE) CardHtml.fromMediaCard(str("content"))?.let { return it }
@@ -1318,56 +1327,6 @@ class TeamsApiClient
             filesJson = filesJson,
         )
 
-        suspend fun editMessage(
-            conversationId: String,
-            messageId: String,
-            htmlContent: String,
-            mentionsJson: String = "[]",
-        ) {
-            if (isDemoMode) return
-            val token = getToken(SCOPE_IC3)
-            val url =
-                "${regionConfig.chatsvcBase()}/conversations/${Uri.encode(conversationId)}/messages/${Uri.encode(messageId)}"
-            val props =
-                JSONObject().apply {
-                    put("edittime", System.currentTimeMillis().toString())
-                    if (mentionsJson.isNotBlank() && mentionsJson != "[]") {
-                        put("mentions", mentionsJson)
-                    }
-                }
-            val body =
-                JSONObject().apply {
-                    put("id", messageId)
-                    put("content", htmlContent)
-                    put("messagetype", "RichText/Html")
-                    put("contenttype", "text")
-                    put("properties", props)
-                }
-            try {
-                httpPut(url, body.toString(), "application/json", token)
-            } catch (e: HttpException) {
-                if (e.code == 404) {
-                    kotlinx.coroutines.delay(500L)
-                    httpPut(url, body.toString(), "application/json", token)
-                } else {
-                    throw e
-                }
-            }
-        }
-
-        suspend fun deleteMessage(
-            conversationId: String,
-            messageId: String,
-        ) {
-            if (isDemoMode) return
-            val token = getToken(SCOPE_IC3)
-            val url =
-                "${regionConfig.chatsvcBase()}/conversations/${Uri.encode(
-                    conversationId,
-                )}/messages/${Uri.encode(messageId)}?behavior=softDelete"
-            httpDeleteRaw(url = url, token = token)
-        }
-
         private suspend fun sendMessageInternal(
             conversationId: String,
             htmlContent: String,
@@ -1426,6 +1385,88 @@ class TeamsApiClient
             )
         }
 
+        /** Adds or takes back your reaction [key] on a chat message. */
+        suspend fun setReaction(
+            conversationId: String,
+            messageId: String,
+            key: String,
+            remove: Boolean,
+        ) {
+            if (isDemoMode) return
+            val path = "/conversations/${Uri.encode(conversationId)}/messages/${Uri.encode(messageId)}/properties?name=emotions"
+            val body =
+                JSONObject()
+                    .put("emotions", JSONObject().put("key", key).put("value", System.currentTimeMillis()))
+                    .toString()
+            // Only DELETE takes a reaction back: a PUT with a zero time keeps it.
+            val method = if (remove) "DELETE" else "PUT"
+            val token = getToken(SCOPE_IC3)
+            try {
+                httpSend(method, regionConfig.chatsvcCloudBase() + path, body, token)
+            } catch (e: UnknownHostException) {
+                // Some DNS servers and VPNs do not know the .microsoft domain yet.
+                Log.w(TAG, "Reaction host not found, trying teams.microsoft.com")
+                httpSend(method, regionConfig.chatsvcBase() + path, body, token)
+            }
+        }
+
+        suspend fun editMessage(
+            conversationId: String,
+            messageId: String,
+            html: String,
+            hasImages: Boolean = false,
+            hasFiles: Boolean = false,
+        ) {
+            if (isDemoMode) return
+            val token = getToken(SCOPE_IC3)
+            val url = messageUrl(conversationId, messageId)
+            val body =
+                JSONObject()
+                    .put("id", messageId)
+                    .put("content", html)
+                    .put("messagetype", "RichText/Html")
+                    .put("contenttype", "text")
+                    .put("properties", JSONObject().put("edittime", System.currentTimeMillis().toString()))
+            if (hasImages || hasFiles) {
+                ChatMessageComposer.keepAttachments(body, JSONObject(httpGet(url, token)), hasFiles)
+            }
+            httpSend("PUT", url, body.toString(), token)
+        }
+
+        suspend fun deleteMessage(
+            conversationId: String,
+            messageId: String,
+        ) {
+            if (isDemoMode) return
+            httpSend("DELETE", "${messageUrl(conversationId, messageId)}?behavior=softDelete", null, getToken(SCOPE_IC3))
+        }
+
+        private fun messageUrl(
+            conversationId: String,
+            messageId: String,
+        ) = "${regionConfig.chatsvcBase()}/conversations/${Uri.encode(conversationId)}/messages/${Uri.encode(messageId)}"
+
+        private suspend fun httpSend(
+            method: String,
+            url: String,
+            body: String?,
+            token: String,
+        ) = withContext(Dispatchers.IO) {
+            val request =
+                Request
+                    .Builder()
+                    .url(url)
+                    .method(method, body?.toRequestBody("application/json".toMediaType()))
+                    .header("Authorization", "Bearer $token")
+                    .header("User-Agent", USER_AGENT)
+                    .build()
+            httpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    throw HttpException.fromResponse(response.code, response.body.string())
+                }
+            }
+        }
+
         // ─── HTTP PUT helper ─────────────────────────────────────────
 
         internal suspend fun httpPut(
@@ -1462,7 +1503,7 @@ class TeamsApiClient
                 files.objects().mapNotNull { file ->
                     val fileType = file.optString("fileType", "").lowercase()
                     if (fileType !in IMAGE_FILE_TYPES ||
-                        ChatMessageComposer.isBlockedFile(file, properties, files.length())
+                        ChatMessageComposer.isBlockedFile(file)
                     ) {
                         return@mapNotNull null
                     }
@@ -1474,11 +1515,18 @@ class TeamsApiClient
             }
         }
 
-        private fun parseReactions(emotions: JSONArray?): List<Reaction> {
+        private fun parseReactions(
+            emotions: JSONArray?,
+            myUserId: String = "",
+        ): List<Reaction> {
             if (emotions == null) return emptyList()
-            return emotions.objects().map { e ->
+            return emotions.objects().mapNotNull { e ->
                 val key = e.optString("key", "")
-                val count = e.optJSONArray("users")?.length() ?: 0
+                val users = e.optJSONArray("users")?.objects().orEmpty()
+                val count = users.size
+                // Teams keeps a key with no users after the last person takes theirs back.
+                if (count == 0) return@mapNotNull null
+                val mine = myUserId.isNotEmpty() && users.any { it.optString("mri").mriToObjectId() == myUserId }
                 val semiIdx = key.indexOf(';')
                 if (semiIdx > 0) {
                     val name = key.substring(0, semiIdx)
@@ -1487,9 +1535,9 @@ class TeamsApiClient
                         cachedTenantId?.let { tid ->
                             regionConfig.customEmojiUrl(tid, objectId)
                         }
-                    Reaction(emoji = name, count = count, imageUrl = imageUrl)
+                    Reaction(emoji = name, count = count, imageUrl = imageUrl, key = key, mine = mine)
                 } else {
-                    Reaction(emoji = emojiManager.getEmoji(key), count = count)
+                    Reaction(emoji = emojiManager.getEmoji(key), count = count, key = key, mine = mine)
                 }
             }
         }

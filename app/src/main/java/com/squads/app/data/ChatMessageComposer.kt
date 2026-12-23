@@ -36,6 +36,20 @@ data class ComposedChatMessage(
     val imageUrls: List<String>,
 )
 
+/** A file shared in a message, as its chip shows it. Without a [url] it cannot be opened. */
+data class SharedFile(
+    val name: String,
+    val url: String?,
+    val isBlocked: Boolean,
+) {
+    val kind: String get() =
+        name
+            .substringAfterLast('.', "")
+            .takeIf { it.length in 1..5 }
+            .orEmpty()
+            .lowercase()
+}
+
 /**
  * Pure builder for Teams `RichText/Html` messages with replies, `@mentions`,
  * inline AMS images, and OneDrive file attachments.
@@ -167,19 +181,18 @@ object ChatMessageComposer {
     fun parseNonImageFiles(
         properties: JSONObject?,
         existingHtml: String = "",
-    ): Pair<String, String> {
-        if (properties == null) return "" to ""
+    ): String {
+        if (properties == null) return ""
         val filesStr = properties.optString("files", "")
-        if (filesStr.isBlank() || filesStr == "[]") return "" to ""
+        if (filesStr.isBlank() || filesStr == "[]") return ""
 
         val files =
             try {
                 JSONArray(filesStr)
             } catch (_: Exception) {
-                return "" to ""
+                return ""
             }
 
-        val plainParts = mutableListOf<String>()
         val htmlParts = mutableListOf<String>()
         val links by lazy {
             Jsoup
@@ -198,8 +211,9 @@ object ChatMessageComposer {
                     .ifBlank { file.optString("title", "") }
                     .ifBlank { "Attachment" }
             val fileInfo = file.optJSONObject("fileInfo")
-            val isBlocked = isBlockedFile(file, properties, files.length())
+            val isBlocked = isBlockedFile(file)
 
+            // Image attachments that are not blocked are already rendered by parseFileAttachmentImages.
             if (fileType in IMAGE_FILE_TYPES && !isBlocked) continue
 
             val objectUrl =
@@ -208,35 +222,66 @@ object ChatMessageComposer {
                     .ifBlank { fileInfo?.optString("shareUrl", "").orEmpty() }
                     .ifBlank { fileInfo?.optString("fileUrl", "").orEmpty() }
 
+            // Avoid duplicating a link already present in the message body.
             if (!isBlocked && objectUrl.isNotBlank() && objectUrl in links) continue
 
             val safeName = fileName.escapeForTeamsHtml()
             if (isBlocked) {
-                plainParts += "⚠ $fileName (blocked by security policy)"
                 htmlParts += "<p><strong>⚠ $safeName</strong> <em>(blocked by security policy)</em></p>"
             } else if (objectUrl.isNotBlank()) {
                 val safeUrl = objectUrl.escapeForTeamsHtml()
-                plainParts += "📎 $fileName"
                 htmlParts += "<p>📎 <a href=\"$safeUrl\">$safeName</a></p>"
             } else {
-                plainParts += "📎 $fileName"
                 htmlParts += "<p>📎 $safeName</p>"
             }
         }
 
-        return plainParts.joinToString("\n") to htmlParts.joinToString("")
+        return htmlParts.joinToString("")
     }
 
-    internal fun isBlockedFile(
-        file: JSONObject,
-        properties: JSONObject,
-        count: Int,
-    ): Boolean =
+    /** Reads back the files of [parseNonImageFiles], which Room stores as HTML. */
+    fun sharedFiles(fileNoticesHtml: String): List<SharedFile> =
+        if (fileNoticesHtml.isBlank()) {
+            emptyList()
+        } else {
+            Jsoup.parse(fileNoticesHtml).select("p").map { p ->
+                val blocked = p.selectFirst("strong")
+                SharedFile(
+                    name =
+                        (blocked ?: p)
+                            .text()
+                            .removePrefix("⚠")
+                            .removePrefix("📎")
+                            .trim(),
+                    url = p.selectFirst("a[href]")?.attr("href"),
+                    isBlocked = blocked != null,
+                )
+            }
+        }
+
+    /** Copies the files and image references of [original] into an [edit], which would otherwise leave them out. */
+    internal fun keepAttachments(
+        edit: JSONObject,
+        original: JSONObject,
+        hasFiles: Boolean,
+    ) {
+        val files = original.optJSONObject("properties")?.str("files").orEmpty()
+        val found = files.isNotBlank() && files != "[]"
+        // Better no edit than an edit that removes the file for everyone.
+        check(found || !hasFiles) { "Attached files not found" }
+        if (found) edit.getJSONObject("properties").put("files", files)
+        original.optJSONArray("amsreferences")?.let { edit.put("amsreferences", it) }
+    }
+
+    internal fun isDeleted(properties: JSONObject?): Boolean = properties?.str("deletetime").orEmpty().let { it.isNotBlank() && it != "0" }
+
+    // A message-level policy_violation can concern text or an overridden decision.
+    internal fun isBlockedFile(file: JSONObject): Boolean =
         file.optString("state").lowercase() in BLOCKED_FILE_STATES ||
             file.optBoolean("isMalware") ||
             file.optJSONObject("fileInfo")?.optBoolean("isMalware") == true ||
-            !file.isNull("malware") ||
-            (count == 1 && properties.optString("policy_violation").let { it.isNotBlank() && it != "null" && it != "false" })
+            file.optBoolean("malware") ||
+            file.optJSONObject("malware")?.optString("verdict")?.lowercase() in BLOCKED_FILE_STATES
 
     private fun isBoundaryAfter(
         text: String,

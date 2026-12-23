@@ -12,9 +12,11 @@ import com.squads.app.data.ChatMediaApi
 import com.squads.app.data.ChatMessage
 import com.squads.app.data.ChatMessageComposer
 import com.squads.app.data.EmojiManager
+import com.squads.app.data.HttpException
 import com.squads.app.data.MentionTarget
 import com.squads.app.data.NetworkMonitor
 import com.squads.app.data.PresenceAvailability
+import com.squads.app.data.QUICK_REACTIONS
 import com.squads.app.data.TeamsApiClient
 import com.squads.app.data.TrouterClient
 import com.squads.app.data.UploadedChatFile
@@ -27,11 +29,15 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -43,6 +49,13 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import javax.inject.Inject
 import kotlin.random.Random
+
+data class FailedChatDraft(
+    val content: String,
+    val reply: ChatMessage?,
+    val mentions: List<MentionTarget>,
+    val attachments: List<PendingChatAttachment>,
+)
 
 data class PendingChatAttachment(
     val uri: Uri,
@@ -108,11 +121,26 @@ class ChatsViewModel
         val error: StateFlow<String?> = _error
 
         private val imageUploads = MutableStateFlow<Map<String, Job>>(emptyMap())
+        private val _failedDrafts = MutableStateFlow<Map<String, FailedChatDraft>>(emptyMap())
+        val failedDrafts: StateFlow<Map<String, FailedChatDraft>> = _failedDrafts
+
+        fun takeFailedDraft(chatId: String): FailedChatDraft? {
+            val draft = _failedDrafts.value[chatId] ?: return null
+            _failedDrafts.value -= chatId
+            return draft
+        }
+
         val uploadingChatIds = imageUploads.map { it.keys }.stateIn(viewModelScope, SharingStarted.Eagerly, emptySet())
 
         private val _mentionSuggestions = MutableStateFlow<List<MentionTarget>>(emptyList())
         val mentionSuggestions: StateFlow<List<MentionTarget>> = _mentionSuggestions
         private var mentionSearchJob: Job? = null
+
+        // Message actions reach Teams in the order they were made: a quick add then take back must not arrive swapped.
+        private val _actionError = MutableSharedFlow<String>(extraBufferCapacity = 1)
+        val actionError: SharedFlow<String> = _actionError
+        private val messageActionLock = Mutex()
+        private val messageActionJobs = mutableSetOf<Job>()
 
         // True while the search in the open chat loads older pages to find a match.
         private val _searchingOlder = MutableStateFlow(false)
@@ -173,7 +201,33 @@ class ChatsViewModel
             loadMyInfo()
             trouterClient.start()
             collectTrouterEvents()
+            keepOpenChatRead()
             observeAuthState()
+        }
+
+        // selectChat marks a chat as read once. A message can also arrive while its page is open, or before it is shown again.
+        private fun keepOpenChatRead() {
+            viewModelScope.launch {
+                combine(
+                    _chats,
+                    chatNotifier.activeChatId,
+                    chatNotifier.isAppInForeground,
+                    _messagesLoading,
+                ) { chats, activeId, inForeground, loading ->
+                    activeId.takeIf { inForeground && !loading && chats.any { it.id == activeId && it.isUnread } }
+                }.distinctUntilChanged().filterNotNull().collect { chatId ->
+                    try {
+                        val fresh = chatRepository.refreshMessages(chatId)
+                        if (chatNotifier.activeChatId.value != chatId || !chatNotifier.isAppInForeground.value) return@collect
+                        _messages.value = mergeWithOptimistic(fresh)
+                        chatRepository.markChatAsRead(chatId, fresh.lastOrNull()?.id)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Marking the open chat as read failed", e)
+                    }
+                }
+            }
         }
 
         private fun observeAuthState() {
@@ -229,8 +283,12 @@ class ChatsViewModel
         }
 
         private fun cancelAllJobs() {
+            // An action that fails after sign-out would write its message back into the wiped database.
+            messageActionJobs.toList().forEach { it.cancel() }
+            messageActionJobs.clear()
             imageUploads.value.values.forEach { it.cancel() }
             imageUploads.value = emptyMap()
+            _failedDrafts.value = emptyMap()
             chatRefreshes.cancel()
             resetOlderMessages()
             openChatJob?.cancel()
@@ -273,12 +331,15 @@ class ChatsViewModel
 
         private fun collectTrouterEvents() {
             viewModelScope.launch {
+                trouterClient.isConnected.collect { if (it) onTrouterConnected() }
+            }
+            viewModelScope.launch {
                 trouterClient.events.collect { event ->
                     when (event) {
                         is TrouterClient.Event.NewMessage -> onTrouterMessage(event)
                         is TrouterClient.Event.PresenceChanged -> onPresenceChanged(event)
                         is TrouterClient.Event.ReadHorizonUpdate -> refreshChatsDebounced()
-                        is TrouterClient.Event.Connected -> onTrouterConnected()
+                        is TrouterClient.Event.Connected -> Unit
                         is TrouterClient.Event.Typing -> onTyping(event)
                         is TrouterClient.Event.CallCallback,
                         is TrouterClient.Event.IncomingCallPush,
@@ -357,12 +418,18 @@ class ChatsViewModel
             }
         }
 
+        // The push service keeps the process alive, so polls would run all day. An overdue one runs as soon as the app is back.
+        private suspend fun awaitForeground() {
+            chatNotifier.isAppInForeground.first { it }
+        }
+
         private fun startChatPolling() {
             chatPollingJob?.cancel()
             chatPollingJob =
                 viewModelScope.launch {
                     while (isActive) {
                         delay(if (trouterClient.isConnected.value) 60_000 else 15_000)
+                        awaitForeground()
                         if (!networkMonitor.isOnline.value) continue
                         try {
                             chatRepository.refreshChats()
@@ -406,7 +473,7 @@ class ChatsViewModel
             openChatJob?.cancel()
             resetOlderMessages()
             _selectedChat.value = chat
-            chatNotifier.activeChatId = chat.id
+            chatNotifier.activeChatId.value = chat.id
             chatNotifier.cancelForChat(chat.id)
             _messages.value = emptyList()
             _messagesLoading.value = true
@@ -601,6 +668,7 @@ class ChatsViewModel
                 viewModelScope.launch {
                     while (isActive) {
                         delay(if (trouterClient.isConnected.value) 30_000 else 10_000)
+                        awaitForeground()
                         if (!networkMonitor.isOnline.value) continue
                         try {
                             val fresh = chatRepository.refreshMessages(chatId)
@@ -626,6 +694,7 @@ class ChatsViewModel
                     }
                     while (isActive) {
                         delay(300_000)
+                        awaitForeground()
                         if (!networkMonitor.isOnline.value) continue
                         fetchPresences()
                     }
@@ -673,18 +742,19 @@ class ChatsViewModel
         fun stopMessagePolling() {
             messagePollingJob?.cancel()
             messagePollingJob = null
+            chatNotifier.activeChatId.value = null
         }
 
         /** Stops polling only if [chatId] is still the open chat, so a page that closes late cannot stop the next one. */
         fun stopMessagePolling(chatId: String) {
-            if (chatNotifier.activeChatId == chatId) chatNotifier.activeChatId = null
+            if (chatNotifier.activeChatId.value == chatId) chatNotifier.activeChatId.value = null
             if (_selectedChat.value?.id == chatId) stopMessagePolling()
         }
 
         /** Restarts polling for the open chat when its page comes back, for example after a screen rotation. */
         fun resumeMessagePolling(chatId: String) {
             if (_selectedChat.value?.id == chatId) {
-                chatNotifier.activeChatId = chatId
+                chatNotifier.activeChatId.value = chatId
                 chatNotifier.cancelForChat(chatId)
                 if (messagePollingJob?.isActive != true) startMessagePolling(chatId)
             }
@@ -711,6 +781,10 @@ class ChatsViewModel
             viewModelScope.launch {
                 val uploadedImages = mutableListOf<AmsUploadedImage>()
                 val uploadedFiles = mutableListOf<UploadedChatFile>()
+
+                fun restoreDraft() {
+                    _failedDrafts.value += chatId to FailedChatDraft(content, replyTo, mentions, attachments)
+                }
                 if (attachments.isNotEmpty()) {
                     val job = checkNotNull(coroutineContext[Job])
                     imageUploads.value += chatId to job
@@ -729,6 +803,7 @@ class ChatsViewModel
                         throw e
                     } catch (e: Exception) {
                         Log.w(TAG, "Attachment upload failed", e)
+                        restoreDraft()
                         _error.value = "Upload failed: ${e.message}"
                         return@launch
                     }
@@ -779,6 +854,8 @@ class ChatsViewModel
                 } catch (e: Exception) {
                     Log.w(TAG, "Send failed, removing optimistic message ${newMsg.id}", e)
                     _messages.value = _messages.value.filterNot { it.id == newMsg.id }
+                    restoreDraft()
+                    runCatching { chatRepository.deleteLocalMessage(chatId, newMsg.id) }
                     _error.value = "Failed to send: ${e.message}"
                 }
             }
@@ -810,11 +887,32 @@ class ChatsViewModel
                 try {
                     chatRepository.insertLocalMessage(chatId, newMsg)
                     api.sendTextMessage(chatId, content, clientMessageId)
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Send failed, removing optimistic message ${newMsg.id}", e)
                     _messages.value = _messages.value.filterNot { it.id == newMsg.id }
+                    runCatching { chatRepository.deleteLocalMessage(chatId, newMsg.id) }
                     _error.value = "Failed to send: ${e.message}"
                 }
+            }
+        }
+
+        fun toggleReaction(
+            chatId: String,
+            message: ChatMessage,
+            key: String,
+        ) {
+            if (chatId.isBlank() || key.isBlank() || message.id.startsWith(LOCAL_ID_PREFIX)) return
+            val current = _messages.value.firstOrNull { it.id == message.id } ?: return
+            val remove = current.hasMyReaction(key)
+            val emoji =
+                current.reactions.firstOrNull { it.key == key }?.emoji
+                    ?: QUICK_REACTIONS.firstOrNull { it.first == key }?.second
+                    ?: return
+            val updated = current.withReactionToggled(key, emoji)
+            applyMessageAction(chatId, current, updated, "Could not save the reaction.") {
+                api.setReaction(chatId, message.id, key, remove)
             }
         }
 
@@ -822,23 +920,15 @@ class ChatsViewModel
             chatId: String,
             message: ChatMessage,
             newText: String,
-            mentions: List<MentionTarget> = emptyList(),
         ) {
-            if (newText.isBlank() || chatId.isBlank() || message.id.startsWith(LOCAL_ID_PREFIX)) return
-            val (html, mentionsArr) = ChatMessageComposer.buildTextAndMentions(newText.trim(), mentions)
-            val previousMessages = _messages.value
-            val updated = message.copy(content = newText.trim(), contentHtml = html)
-            _messages.value = previousMessages.map { if (it.id == message.id) updated else it }
-
-            viewModelScope.launch {
-                try {
-                    chatRepository.updateLocalMessage(chatId, message.id, updated.content, updated.contentHtml)
-                    api.editMessage(chatId, message.id, html, mentionsArr.toString())
-                } catch (e: Exception) {
-                    Log.w(TAG, "Edit message failed", e)
-                    _messages.value = previousMessages
-                    _error.value = "Failed to edit: ${e.message}"
-                }
+            val text = newText.trim()
+            // The message shown now: reactions may have changed since the edit started.
+            val current = _messages.value.firstOrNull { it.id == message.id } ?: return
+            if (chatId.isBlank() || text.isBlank() || !current.canEdit() || text == current.content) return
+            val html = editedHtml(current, text)
+            val updated = current.copy(content = text, contentHtml = html, isEdited = true)
+            applyMessageAction(chatId, current, updated, "Could not edit the message.") {
+                api.editMessage(chatId, current.id, html, hasImages = current.imageUrls.isNotEmpty(), hasFiles = current.hasAttachedFiles())
             }
         }
 
@@ -846,19 +936,71 @@ class ChatsViewModel
             chatId: String,
             message: ChatMessage,
         ) {
-            if (chatId.isBlank() || message.id.startsWith(LOCAL_ID_PREFIX)) return
-            val previousMessages = _messages.value
-            _messages.value = previousMessages.filterNot { it.id == message.id }
+            val current = _messages.value.firstOrNull { it.id == message.id } ?: return
+            if (chatId.isBlank() || !current.canDelete()) return
+            applyMessageAction(chatId, current, null, "Could not delete the message.") {
+                api.deleteMessage(chatId, current.id)
+            }
+        }
 
+        // Shows [updated] at once (null removes the message), then tells Teams. If Teams refuses,
+        // only this message goes back, so messages that arrived meanwhile stay.
+        private fun applyMessageAction(
+            chatId: String,
+            before: ChatMessage,
+            updated: ChatMessage?,
+            failure: String,
+            call: suspend () -> Unit,
+        ) {
+            replaceShown(before.id, updated)
             viewModelScope.launch {
+                val job = checkNotNull(coroutineContext[Job])
+                messageActionJobs += job
                 try {
-                    chatRepository.deleteLocalMessage(chatId, message.id)
-                    api.deleteMessage(chatId, message.id)
+                    messageActionLock.withLock {
+                        if (updated != null) {
+                            chatRepository.insertLocalMessage(chatId, updated)
+                        } else {
+                            chatRepository.deleteLocalMessage(chatId, before.id)
+                        }
+                        call()
+                    }
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "Delete message failed", e)
-                    _messages.value = previousMessages
-                    _error.value = "Failed to delete: ${e.message}"
+                    Log.w(TAG, "Message action failed: ${(e as? HttpException)?.summary ?: e.javaClass.simpleName}")
+                    if (_selectedChat.value?.id == chatId) undoShown(before, updated)
+                    runCatching { chatRepository.insertLocalMessage(chatId, before) }
+                    _actionError.tryEmit(failure)
+                } finally {
+                    messageActionJobs -= job
                 }
+            }
+        }
+
+        private fun replaceShown(
+            id: String,
+            updated: ChatMessage?,
+        ) {
+            _messages.value =
+                if (updated == null) {
+                    _messages.value.filterNot { it.id == id }
+                } else {
+                    _messages.value.map { if (it.id == id) updated else it }
+                }
+        }
+
+        // Puts [before] back unless a refresh has already replaced the change.
+        private fun undoShown(
+            before: ChatMessage,
+            updated: ChatMessage?,
+        ) {
+            val shown = _messages.value
+            if (updated == null) {
+                if (shown.any { it.id == before.id }) return
+                _messages.value = (shown + before).sortedBy { it.timestamp }
+            } else if (shown.any { it == updated }) {
+                _messages.value = shown.map { if (it.id == before.id) before else it }
             }
         }
 

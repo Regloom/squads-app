@@ -32,7 +32,13 @@ class MailRepository
             nextLink: String? = null,
         ): String? {
             val page = mailApi.getMailPage(folderId = folderId, nextLink = nextLink)
-            mailDao.insertMail(page.messages.map { it.toEntity() })
+            val messages = page.messages.map { it.toEntity() }
+            val hasMore = page.nextLink != null
+            when {
+                folderId == null -> mailDao.insertMail(messages)
+                nextLink == null -> mailDao.refreshFirstPage(folderId, messages, hasMore)
+                else -> mailDao.insertOlderPage(folderId, messages, hasMore)
+            }
             return page.nextLink
         }
 

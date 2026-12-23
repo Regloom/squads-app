@@ -84,6 +84,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -108,6 +109,7 @@ import com.squads.app.ui.components.animateScrollToCenter
 import com.squads.app.ui.components.animateScrollToStart
 import com.squads.app.viewmodel.ChatsViewModel
 import com.squads.app.viewmodel.PendingChatAttachment
+import com.squads.app.viewmodel.canEdit
 import dev.chrisbanes.haze.HazeInput
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.blur.hazeBlur
@@ -158,6 +160,16 @@ fun ChatDetailScreen(
     var deletingMessage by remember { mutableStateOf<ChatMessage?>(null) }
     var pendingAttachments by remember { mutableStateOf<List<PendingChatAttachment>>(emptyList()) }
     var selectedMentions by remember { mutableStateOf<List<MentionTarget>>(emptyList()) }
+    val failedDrafts by viewModel.failedDrafts.collectAsState()
+    val composerEmpty = editingMessage == null && inputText.isEmpty() && pendingAttachments.isEmpty() && replyingTo == null
+    LaunchedEffect(chat?.id, failedDrafts[chat?.id], composerEmpty) {
+        if (!composerEmpty) return@LaunchedEffect
+        val draft = viewModel.takeFailedDraft(chat?.id ?: return@LaunchedEffect) ?: return@LaunchedEffect
+        inputText = draft.content
+        selectedMentions = draft.mentions
+        pendingAttachments = draft.attachments
+        replyingTo = draft.reply
+    }
 
     val imagePicker =
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
@@ -452,6 +464,7 @@ fun ChatDetailScreen(
                                                     isFirstInGroup = isFirstInGroup,
                                                     onImageClick = { url -> fullscreenImageUrl = url },
                                                     onLongClick = { actionTargetMessage = msg },
+                                                    onReactionClick = { viewModel.toggleReaction(currentChat?.id ?: "", msg, it) },
                                                 )
                                             }
                                         }
@@ -589,7 +602,7 @@ fun ChatDetailScreen(
                     val editing = editingMessage
                     if (editing != null) {
                         if (inputText.isNotBlank()) {
-                            viewModel.editMessage(chatId, editing, inputText, selectedMentions)
+                            viewModel.editMessage(chatId, editing, inputText)
                             editingMessage = null
                             inputText = ""
                             selectedMentions = emptyList()
@@ -613,10 +626,15 @@ fun ChatDetailScreen(
         }
     }
 
+    LaunchedEffect(viewModel) { viewModel.actionError.collect { Toast.makeText(context, it, Toast.LENGTH_LONG).show() } }
     actionTargetMessage?.let { target ->
-        val canModify = target.isFromMe && !target.id.startsWith("local_")
+        val canModify = target.isFromMe && !target.id.startsWith("local-")
         MessageActionsSheet(
             message = target,
+            onReact = {
+                viewModel.toggleReaction(chat?.id ?: "", target, it)
+                actionTargetMessage = null
+            },
             onReply = {
                 editingMessage = null
                 replyingTo = target
@@ -630,7 +648,7 @@ fun ChatDetailScreen(
                 actionTargetMessage = null
             },
             onEdit =
-                if (canModify) {
+                if (target.canEdit()) {
                     {
                         replyingTo = null
                         pendingAttachments = emptyList()

@@ -1,9 +1,11 @@
 package com.squads.app.ui.mail
 
+import android.view.View
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.EnterExitState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,15 +28,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.ReplyAll
 import androidx.compose.material.icons.filled.Archive
-import androidx.compose.material.icons.filled.AttachFile
-import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.DriveFileMove
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Flag
@@ -74,6 +72,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -82,6 +81,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -90,6 +90,8 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.navigation3.ui.LocalNavAnimatedContentScope
+import com.squads.app.R
 import com.squads.app.data.MailAttachment
 import com.squads.app.data.MailFolder
 import com.squads.app.data.MailImportance
@@ -108,6 +110,7 @@ import com.squads.app.ui.components.rememberShowSkeleton
 import com.squads.app.ui.navigation.MailList
 import com.squads.app.ui.theme.BottomNavHeight
 import com.squads.app.viewmodel.MailViewModel
+import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -426,7 +429,7 @@ private fun MailRow(
                     if (mail.hasAttachments) {
                         Spacer(Modifier.width(6.dp))
                         Icon(
-                            Icons.Default.AttachFile,
+                            painterResource(R.drawable.ic_paperclip),
                             contentDescription = null,
                             modifier = Modifier.height(16.dp),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -496,10 +499,29 @@ fun MailDetailScreen(
     onToggleRead: () -> Unit = {},
     onToggleFlag: () -> Unit = {},
     onArchive: () -> Unit = {},
-    onDelete: () -> Unit = {},
+    needsDeleteConfirmation: suspend () -> Boolean?,
+    onDelete: (Boolean) -> Unit,
     onMoveToFolder: (String) -> Unit = {},
     onAttachmentClick: (MailAttachment) -> Unit = {},
 ) {
+    val scope = rememberCoroutineScope()
+    var checkingDelete by remember(mail.id) { mutableStateOf(false) }
+    var confirmDelete by remember(mail.id) { mutableStateOf(false) }
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("Delete permanently?") },
+            text = { Text("This email will be permanently deleted. This can't be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    onDelete(true)
+                }) { Text("Delete permanently") }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+
     var menuExpanded by remember { mutableStateOf(false) }
     var showMoveDialog by remember { mutableStateOf(false) }
     var showRecipients by remember { mutableStateOf(false) }
@@ -510,7 +532,7 @@ fun MailDetailScreen(
                 title = { Text(mail.subject, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        Icon(painterResource(R.drawable.ic_arrow_left), contentDescription = "Back")
                     }
                 },
                 actions = {
@@ -522,10 +544,25 @@ fun MailDetailScreen(
                         )
                     }
                     IconButton(onClick = onArchive) {
-                        Icon(Icons.Default.Archive, contentDescription = "Archive")
+                        Icon(painterResource(R.drawable.ic_archive), contentDescription = "Archive")
                     }
-                    IconButton(onClick = onDelete) {
-                        Icon(Icons.Default.Delete, contentDescription = "Delete")
+                    IconButton(
+                        enabled = !checkingDelete,
+                        onClick = {
+                            if (!checkingDelete) {
+                                checkingDelete = true
+                                scope.launch {
+                                    when (needsDeleteConfirmation()) {
+                                        true -> confirmDelete = true
+                                        false -> onDelete(false)
+                                        null -> Unit
+                                    }
+                                    checkingDelete = false
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(painterResource(R.drawable.ic_trash), contentDescription = "Delete")
                     }
                     Box {
                         IconButton(onClick = { menuExpanded = true }) {
@@ -656,7 +693,11 @@ fun MailDetailScreen(
                                     if (isDownloading) {
                                         CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                                     } else {
-                                        Icon(Icons.Default.AttachFile, contentDescription = null, modifier = Modifier.size(16.dp))
+                                        Icon(
+                                            painterResource(R.drawable.ic_paperclip),
+                                            contentDescription = null,
+                                            modifier = Modifier.size(16.dp),
+                                        )
                                     }
                                 },
                             )
@@ -783,6 +824,14 @@ private fun MailBodyWebView(
             """.trimIndent()
         }
 
+    // Android can crash when it draws a new WebView while the page slides, so it is built after the slide in
+    // and hidden as soon as the page leaves.
+    val navTransition = LocalNavAnimatedContentScope.current.transition
+    val settled = navTransition.currentState == EnterExitState.Visible && navTransition.targetState == EnterExitState.Visible
+    var built by remember { mutableStateOf(false) }
+    if (settled) built = true
+    if (!built) return
+
     AndroidView(
         factory = { ctx ->
             WebView(ctx).apply {
@@ -850,6 +899,7 @@ private fun MailBodyWebView(
             }
         },
         update = { webView ->
+            webView.visibility = if (settled) View.VISIBLE else View.INVISIBLE
             webView.setBackgroundColor(bgArgb)
             val loadKey = styledHtml to allowRemote
             if (webView.tag != loadKey) {
@@ -907,7 +957,7 @@ private fun FolderChipsSkeleton(modifier: Modifier = Modifier) {
                 Modifier
                     .width(width)
                     .height(32.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(MaterialTheme.shapes.small)
                     .background(color),
             )
             Spacer(Modifier.width(8.dp))

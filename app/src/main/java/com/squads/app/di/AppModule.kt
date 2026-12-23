@@ -2,6 +2,8 @@ package com.squads.app.di
 
 import android.content.Context
 import androidx.room.Room
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import coil3.ImageLoader
 import coil3.disk.DiskCache
 import coil3.disk.directory
@@ -75,8 +77,31 @@ object AppModule {
     ): SquadsDatabase =
         Room
             .databaseBuilder(context, SquadsDatabase::class.java, "squads.db")
+            .addMigrations(cacheMigration(3), cacheMigration(4))
             .fallbackToDestructiveMigration(dropAllTables = true)
             .build()
+
+    // The fork and upstream shipped different sets of columns under version 3.
+    private fun cacheMigration(from: Int) =
+        object : Migration(from, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                fun addMissing(
+                    table: String,
+                    column: String,
+                    definition: String,
+                ) {
+                    db.query("SELECT * FROM $table LIMIT 0").use {
+                        if (it.getColumnIndex(column) >= 0) return
+                    }
+                    db.execSQL("ALTER TABLE $table ADD COLUMN $column $definition")
+                }
+                addMissing("messages", "isEdited", "INTEGER NOT NULL DEFAULT 0")
+                addMissing("messages", "fileNoticesHtml", "TEXT NOT NULL DEFAULT ''")
+                addMissing("mail", "ccRecipientsJson", "TEXT NOT NULL DEFAULT '[]'")
+                addMissing("mail", "isFlagged", "INTEGER NOT NULL DEFAULT 0")
+                addMissing("mail", "conversationId", "TEXT NOT NULL DEFAULT ''")
+            }
+        }
 
     @Provides
     fun provideChatDao(db: SquadsDatabase): ChatDao = db.chatDao()

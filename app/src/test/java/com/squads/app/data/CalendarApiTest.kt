@@ -10,6 +10,12 @@ import java.time.ZoneOffset
 
 class CalendarApiTest {
     @Test
+    fun `tentative action and refreshed response use different Graph values`() {
+        assertEquals("tentativelyAccept", EventResponse.TENTATIVE.graphAction)
+        assertEquals("tentativelyAccepted", EventResponse.TENTATIVE.statusValue)
+    }
+
+    @Test
     fun `buildRespondPayload sets sendResponse and optional comment`() {
         val noComment = JSONObject(CalendarApi.buildRespondPayload())
         assertTrue(noComment.getBoolean("sendResponse"))

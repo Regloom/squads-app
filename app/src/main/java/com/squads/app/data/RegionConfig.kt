@@ -49,6 +49,9 @@ class RegionConfig
 
         fun chatsvcBase(): String = "https://teams.microsoft.com/api/chatsvc/${region ?: DEFAULT}/v1/users/ME"
 
+        // Reactions go through this host, as in the Teams web client.
+        fun chatsvcCloudBase(): String = "https://teams.cloud.microsoft/api/chatsvc/${region ?: DEFAULT}/v1/users/ME"
+
         fun csaBase(): String = "https://teams.microsoft.com/api/csa/${region ?: DEFAULT}/api/v2/teams"
 
         fun upsSubscriptionUrl(endpointId: String): String =
@@ -59,9 +62,9 @@ class RegionConfig
             objectId: String,
         ): String = "https://${regionCode()}-prod.asyncgw.teams.microsoft.com/v1/$tenantId/objects/$objectId/views/imgt2_anim"
 
-        fun amsBase(): String = "https://${regionCode()}-prod.asyncgw.teams.microsoft.com"
-
         fun trouterDefaultUrl(): String = "wss://go-${regionCode()}.trouter.teams.microsoft.com/v4/c"
+
+        fun amsBase(): String = "https://${regionCode()}-prod.asyncgw.teams.microsoft.com"
 
         private fun regionCode(): String =
             when (region) {

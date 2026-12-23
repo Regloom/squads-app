@@ -61,13 +61,17 @@ fun ChatMessage.toEntity(chatId: String): ChatMessageEntity =
                                 .JSONObject()
                                 .put("emoji", r.emoji)
                                 .put("count", r.count)
+                                .put("key", r.key)
+                                .put("mine", r.mine)
                                 .apply { if (r.imageUrl != null) put("imageUrl", r.imageUrl) },
                         )
                     }
                 }.toString(),
         imageUrlsJson = JSONArray(imageUrls).toString(),
+        fileNoticesHtml = fileNoticesHtml,
         replyToName = replyToName,
         replyToPreview = replyToPreview,
+        isEdited = isEdited,
     )
 
 fun ChatMessageEntity.toDomain(): ChatMessage =
@@ -82,8 +86,10 @@ fun ChatMessageEntity.toDomain(): ChatMessage =
         isFromMe = isFromMe,
         reactions = parseReactionsJson(reactionsJson),
         imageUrls = jsonArrayToStringList(imageUrlsJson),
+        fileNoticesHtml = fileNoticesHtml,
         replyToName = replyToName,
         replyToPreview = replyToPreview,
+        isEdited = isEdited,
     )
 
 // ─── MailMessage ────────────────────────────────────────────
@@ -147,6 +153,8 @@ private fun parseReactionsJson(json: String): List<Reaction> =
                 emoji = obj.getString("emoji"),
                 count = obj.getInt("count"),
                 imageUrl = if (obj.has("imageUrl")) obj.getString("imageUrl") else null,
+                key = obj.optString("key"),
+                mine = obj.optBoolean("mine"),
             )
         }
     } catch (_: Exception) {

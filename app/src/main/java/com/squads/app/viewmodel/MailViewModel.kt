@@ -120,6 +120,9 @@ class MailViewModel
         private var recipientSearchJob: Job? = null
         private val refreshes = LatestLoad(viewModelScope, _isLoading)
         private val pages = LatestLoad(viewModelScope, _isLoadingMore)
+        private val _readUpdates = MutableStateFlow<Set<String>>(emptySet())
+        val readUpdates: StateFlow<Set<String>> = _readUpdates
+        private var deletedItemsId: String? = null
         private val movingIds = mutableSetOf<String>()
         private val folderLoads = LatestLoad(viewModelScope, _foldersLoading)
 
@@ -130,6 +133,7 @@ class MailViewModel
                     pages.cancel()
                     refreshes.cancel()
                     lastLoadTime = 0L
+                    deletedItemsId = null
                     nextLinkByFolder.clear()
                     _hasMore.value = false
                     _selectedMail.value = null
@@ -243,9 +247,6 @@ class MailViewModel
             openingMailId = null
             _selectedMail.value = mail
             _isDetailLoading.value = true
-            if (!mail.isRead) {
-                markReadQuietly(mail.id, true)
-            }
             viewModelScope.launch {
                 try {
                     coroutineScope {
@@ -263,6 +264,7 @@ class MailViewModel
                         if (_selectedMail.value?.id != mail.id) return@coroutineScope
                         _selectedMail.value = detail.copy(isRead = true)
                         _authToken.value = token
+                        if (!detail.isRead) markReadQuietly(detail.id, true)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to load mail detail", e)
@@ -326,31 +328,44 @@ class MailViewModel
             messageId: String,
             isRead: Boolean,
         ) {
+            if (messageId in _readUpdates.value) return
+            _readUpdates.value += messageId
             viewModelScope.launch {
                 try {
                     mailRepository.setRead(messageId, isRead)
                     refreshFoldersQuietly()
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to mark read", e)
+                    if (_selectedMail.value?.id == messageId) _selectedMail.value = _selectedMail.value?.copy(isRead = !isRead)
+                    _statusMessage.tryEmit("Could not update read status.")
+                } finally {
+                    _readUpdates.value -= messageId
                 }
             }
         }
 
         fun toggleRead(mail: MailMessage) {
-            val next = !mail.isRead
-            if (_selectedMail.value?.id == mail.id) {
-                _selectedMail.value = _selectedMail.value?.copy(isRead = next)
-            }
+            val current = _selectedMail.value?.takeIf { it.id == mail.id } ?: mail
+            if (_isDetailLoading.value || mail.id in _readUpdates.value) return
+            val next = !current.isRead
+            _readUpdates.value += current.id
+            if (_selectedMail.value?.id == mail.id) _selectedMail.value = current.copy(isRead = next)
             viewModelScope.launch {
                 try {
                     mailRepository.setRead(mail.id, next)
-                    refreshFoldersQuietly()
                     _statusMessage.tryEmit(if (next) "Marked as read" else "Marked as unread")
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
+                    Log.w("MailViewModel", "Toggle read failed: ${e.javaClass.simpleName}")
                     if (_selectedMail.value?.id == mail.id) {
                         _selectedMail.value = _selectedMail.value?.copy(isRead = !next)
                     }
-                    _statusMessage.tryEmit("Action failed: ${e.message ?: "error"}")
+                    _statusMessage.tryEmit("Could not update read status.")
+                } finally {
+                    _readUpdates.value -= mail.id
                 }
             }
         }
@@ -373,32 +388,55 @@ class MailViewModel
             }
         }
 
+        suspend fun needsDeleteConfirmation(mail: MailMessage): Boolean? =
+            try {
+                mail.folderId == deletedItemsFolderId()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                _statusMessage.tryEmit("Could not check the Deleted Items folder.")
+                null
+            }
+
         fun deleteMail(
             mail: MailMessage,
-            onDone: () -> Unit = {},
+            archive: Boolean,
+            permanentDeleteConfirmed: Boolean = false,
+            goBack: () -> Unit,
         ) {
-            if (!movingIds.add(mail.id)) return
-            onDone()
+            if (!archive && (deletedItemsId == null || (mail.folderId == deletedItemsId) != permanentDeleteConfirmed)) return
+            if (_selectedMail.value?.id != mail.id || !movingIds.add(mail.id)) return
+            goBack()
             viewModelScope.launch {
                 try {
-                    if (mail.folderId == mailApi.wellKnownFolderId("deleteditems")) {
+                    if (archive) {
+                        mailRepository.moveMail(mail.id, "archive")
+                        _statusMessage.tryEmit("Archived")
+                    } else if (permanentDeleteConfirmed) {
                         mailRepository.deleteMail(mail.id)
                         _statusMessage.tryEmit("Deleted permanently")
                     } else {
                         mailRepository.moveMail(mail.id, "deleteditems")
                         _statusMessage.tryEmit("Moved to Deleted Items")
                     }
-                    refreshFoldersQuietly()
+                    // Graph's nextLink uses $skip. Removing a row shifts every later page.
+                    nextLinkByFolder.clear()
+                    _hasMore.value = false
+                    refreshMail(forceRefresh = true)
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
+                    Log.w("MailViewModel", "Mail action failed: ${e.javaClass.simpleName}")
                     refreshMail(forceRefresh = true)
-                    _statusMessage.tryEmit("Delete failed: ${e.message ?: "error"}")
+                    _statusMessage.tryEmit(if (archive) "Could not archive email." else "Could not delete email.")
                 } finally {
                     movingIds.remove(mail.id)
                 }
             }
         }
+
+        private suspend fun deletedItemsFolderId(): String =
+            deletedItemsId ?: mailApi.wellKnownFolderId("deleteditems").also { deletedItemsId = it }
 
         fun archiveMail(
             mail: MailMessage,
@@ -418,6 +456,9 @@ class MailViewModel
             viewModelScope.launch {
                 try {
                     mailRepository.moveMail(mail.id, destinationFolderId)
+                    nextLinkByFolder.clear()
+                    _hasMore.value = false
+                    refreshMail(forceRefresh = true)
                     refreshFoldersQuietly()
                     _statusMessage.tryEmit(label)
                 } catch (e: CancellationException) {
@@ -442,32 +483,27 @@ class MailViewModel
             viewModelScope.launch {
                 _downloadingAttachmentId.value = attachment.id
                 try {
-                    val bytes = mailApi.downloadAttachment(mailId, attachment.id)
-                    val opened =
+                    val file =
                         withContext(Dispatchers.IO) {
-                            MailAttachmentHelper.saveToCacheAndOpen(
-                                context = appContext,
-                                downloadGeneration = generation,
-                                fileName = attachment.name,
-                                contentType = attachment.contentType,
-                                bytes = bytes,
-                            )
-                        }
+                            MailAttachmentHelper.downloadToCache(appContext.cacheDir, generation, attachment.name) { output ->
+                                mailApi.downloadAttachment(mailId, attachment.id, output)
+                            }
+                        } ?: return@launch
+                    if (_selectedMail.value?.id != mailId) return@launch
+                    val opened = MailAttachmentHelper.open(appContext, generation, file, attachment.contentType)
                     if (!opened && generation == MailAttachmentHelper.generation) {
                         _statusMessage.tryEmit("No app found to open ${attachment.name}")
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w(TAG, "Attachment download failed", e)
-                    _statusMessage.tryEmit("Download failed: ${e.message ?: "error"}")
+                    Log.w("MailViewModel", "Attachment download failed", e)
+                    _statusMessage.tryEmit("Could not download attachment.")
                 } finally {
                     _downloadingAttachmentId.value = null
                 }
             }
         }
-
-        // ─── Compose / Reply / Forward / Draft ───────────────────────
 
         fun startCompose(
             mode: String,

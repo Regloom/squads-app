@@ -131,7 +131,7 @@ class TrouterPushService : Service() {
             serviceScope.launch {
                 trouterClient.events.collect { event ->
                     if (event is TrouterClient.Event.NewMessage && !event.isUpdate) {
-                        if (isChannelThread(event.chatId)) return@collect
+                        if (isChannelThread(event.chatId) || isSystemThread(event.chatId)) return@collect
                         val myId = withContext(Dispatchers.Default) { api.resolveCurrentUserId() }
                         val senderId = event.senderMri.mriToObjectId()
                         if (!myId.isNullOrBlank() && senderId.equals(myId, ignoreCase = true)) return@collect
@@ -228,3 +228,6 @@ class TrouterPushService : Service() {
 internal fun isChannelThread(chatId: String): Boolean =
     chatId.endsWith("@thread.tacv2", ignoreCase = true) ||
         chatId.endsWith("@thread.skype", ignoreCase = true)
+
+// Teams' own feeds, such as 48:notifications and 48:calllogs. They are not chats the app can open.
+internal fun isSystemThread(chatId: String): Boolean = chatId.startsWith("48:")

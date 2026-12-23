@@ -35,6 +35,8 @@ import javax.inject.Singleton
 private const val TAG = "Trouter"
 private const val REGISTRAR_RENEW_INTERVAL_MS = 45 * 60 * 1000L
 
+private const val HANDSHAKE_TIMEOUT_MS = 30_000L
+
 @Singleton
 class TrouterClient
     @Inject
@@ -291,6 +293,14 @@ class TrouterClient
             if (shouldReconnect) scheduleReconnect()
         }
 
+        // Does not wait for onFailure: on a phone it once never came after cancel(), and the app stayed offline.
+        private fun dropAndReconnect(webSocket: WebSocket) {
+            webSocket.cancel()
+            synchronized(this) {
+                if (ws === webSocket) handleDisconnect(shouldReconnect = true)
+            }
+        }
+
         // ─── Auth ──────────────────────────────────────────────────
 
         private fun authenticate(webSocket: WebSocket) {
@@ -317,11 +327,17 @@ class TrouterClient
                         }
                     webSocket.send("5:::$auth")
                     Log.d(TAG, "Auth sent")
+                    // The socket has no read timeout, so a server that never answers would leave it waiting forever.
+                    delay(HANDSHAKE_TIMEOUT_MS)
+                    if (ws === webSocket && !_isConnected.value) {
+                        Log.w(TAG, "No answer to auth, reconnecting")
+                        dropAndReconnect(webSocket)
+                    }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Auth failed", e)
-                    webSocket.cancel()
+                    dropAndReconnect(webSocket)
                 }
             }
         }
@@ -352,8 +368,7 @@ class TrouterClient
                 val host = TrouterUrlPolicy.hostForLog(surl)
                 Log.w(TAG, "Rejecting surl with disallowed host $host")
                 trouterSurl = null
-                // cancel() surfaces as onFailure, so the normal backoff reconnect kicks in.
-                webSocket.cancel()
+                dropAndReconnect(webSocket)
                 return
             }
             scope?.launch {
@@ -374,7 +389,7 @@ class TrouterClient
                     throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Register failed", e)
-                    webSocket.cancel()
+                    dropAndReconnect(webSocket)
                 }
             }
         }
@@ -412,7 +427,7 @@ class TrouterClient
                             throw e
                         } catch (e: Exception) {
                             Log.w(TAG, "Registrar renewal failed: ${e.javaClass.simpleName}")
-                            webSocket.cancel()
+                            dropAndReconnect(webSocket)
                             break
                         }
                     }
@@ -491,8 +506,8 @@ class TrouterClient
                         _events.tryEmit(Event.Typing(chatId, sender))
                     }
                     resourceType == "NewMessage" && messageType in SHOWN_MESSAGE_TYPES -> {
-                        val rawContent = resource.optString("content", "")
-                        val preview = HtmlParser.parseMessage(rawContent).text.take(200)
+                        // Same reading as in the chat, so an app card shows its text and not Teams' placeholder.
+                        val preview = HtmlParser.parseMessage(with(api) { resource.contentHtml() }).text.take(200)
                         val senderMri = resource.optString("from", "").substringAfterLast("/")
                         _events.tryEmit(
                             Event.NewMessage(

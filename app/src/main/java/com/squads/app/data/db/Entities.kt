@@ -1,5 +1,6 @@
 package com.squads.app.data.db
 
+import androidx.room.ColumnInfo
 import androidx.room.Entity
 import androidx.room.PrimaryKey
 
@@ -32,6 +33,8 @@ data class ChatMessageEntity(
     val imageUrlsJson: String, // JSON array
     val replyToName: String?,
     val replyToPreview: String?,
+    val isEdited: Boolean = false,
+    @ColumnInfo(defaultValue = "''") val fileNoticesHtml: String = "",
 )
 
 @Entity(tableName = "mail")

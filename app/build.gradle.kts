@@ -21,8 +21,8 @@ android {
         applicationId = "com.squads.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 15
-        versionName = "0.8.2"
+        versionCode = 16
+        versionName = "0.9.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -112,6 +112,8 @@ tasks.configureEach {
 }
 
 dependencies {
+    implementation("io.getstream:stream-webrtc-android:1.3.10")
+    implementation("androidx.compose.material:material-icons-extended")
     // Compose BOM — single version for all Compose libs
     val composeBom = platform("androidx.compose:compose-bom:2026.12.00")
     implementation(composeBom)
@@ -121,10 +123,9 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.ui:ui-tooling-preview")
     implementation("androidx.compose.material3:material3:1.5.0")
-    implementation("androidx.compose.material:material-icons-extended")
 
     // Activity & Navigation
-    implementation("androidx.activity:activity-compose:1.13.0")
+    implementation("androidx.activity:activity-compose:1.13.1")
     implementation("androidx.navigation3:navigation3-runtime:1.2.2")
     implementation("androidx.navigation3:navigation3-ui:1.2.2")
     implementation("androidx.lifecycle:lifecycle-viewmodel-navigation3:2.11.1")
@@ -150,16 +151,16 @@ dependencies {
     implementation("androidx.compose.ui:ui-text-google-fonts")
 
     // Haze (glassmorphism / blur effects)
-    implementation("dev.chrisbanes.haze:haze:2.2.0")
-    implementation("dev.chrisbanes.haze:haze-blur:2.2.0")
-    implementation("dev.chrisbanes.haze:haze-blur-materials:2.2.0")
+    implementation("dev.chrisbanes.haze:haze:2.3.0")
+    implementation("dev.chrisbanes.haze:haze-blur:2.3.0")
+    implementation("dev.chrisbanes.haze:haze-blur-materials:2.3.0")
 
     // HTTP client
     implementation("com.squareup.okhttp3:okhttp:5.5.1")
 
     // Image loading (Coil 3)
-    implementation("io.coil-kt.coil3:coil-compose:3.6.3")
-    implementation("io.coil-kt.coil3:coil-network-okhttp:3.6.3")
+    implementation("io.coil-kt.coil3:coil-compose:3.7.0")
+    implementation("io.coil-kt.coil3:coil-network-okhttp:3.7.0")
 
     // Room database
     val roomVersion = "2.8.5"
@@ -170,9 +171,6 @@ dependencies {
     // HTML parsing
     implementation("org.jsoup:jsoup:1.24.1")
 
-    // WebRTC for native Teams audio/video calling
-    implementation("io.getstream:stream-webrtc-android:1.3.10")
-
     // Browser (CustomTab for OAuth)
     implementation("androidx.browser:browser:1.10.0")
 
@@ -180,13 +178,13 @@ dependencies {
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
 
     // Splash screen
-    implementation("androidx.core:core-ktx:1.19.1")
+    implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.core:core-splashscreen:1.2.0")
 
     // Testing
     testImplementation("org.junit.jupiter:junit-jupiter:6.1.3")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
-    testImplementation("org.json:json:20260814")
+    testImplementation("org.json:json:20261213")
     androidTestImplementation(composeBom)
     androidTestImplementation("androidx.test:runner:1.7.0")
     androidTestImplementation("androidx.test:rules:1.7.0")
