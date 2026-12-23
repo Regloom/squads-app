@@ -262,9 +262,9 @@ class MailViewModel
                         val detail = detailDeferred.await()
                         val token = tokenDeferred.await()
                         if (_selectedMail.value?.id != mail.id) return@coroutineScope
-                        _selectedMail.value = detail.copy(isRead = true)
+                        _selectedMail.value = detail
                         _authToken.value = token
-                        if (!detail.isRead) markReadQuietly(detail.id, true)
+                        if (!detail.isRead) updateRead(detail, isRead = true, notify = false)
                     }
                 } catch (e: Exception) {
                     Log.w(TAG, "Failed to load mail detail", e)
@@ -296,9 +296,9 @@ class MailViewModel
                         val detail = detailDeferred.await()
                         val token = tokenDeferred.await()
                         if (openingMailId != mailId) return@coroutineScope
-                        _selectedMail.value = detail.copy(isRead = true)
+                        _selectedMail.value = detail
                         _authToken.value = token
-                        if (!detail.isRead) markReadQuietly(detail.id, true)
+                        if (!detail.isRead) updateRead(detail, isRead = true, notify = false)
                     }
                 } catch (e: CancellationException) {
                     throw e
@@ -324,46 +324,33 @@ class MailViewModel
 
         // ─── Mail actions ────────────────────────────────────────────
 
-        private fun markReadQuietly(
-            messageId: String,
-            isRead: Boolean,
-        ) {
-            if (messageId in _readUpdates.value) return
-            _readUpdates.value += messageId
-            viewModelScope.launch {
-                try {
-                    mailRepository.setRead(messageId, isRead)
-                    refreshFoldersQuietly()
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to mark read", e)
-                    if (_selectedMail.value?.id == messageId) _selectedMail.value = _selectedMail.value?.copy(isRead = !isRead)
-                    _statusMessage.tryEmit("Could not update read status.")
-                } finally {
-                    _readUpdates.value -= messageId
-                }
-            }
-        }
-
         fun toggleRead(mail: MailMessage) {
             val current = _selectedMail.value?.takeIf { it.id == mail.id } ?: mail
-            if (_isDetailLoading.value || mail.id in _readUpdates.value) return
-            val next = !current.isRead
-            _readUpdates.value += current.id
-            if (_selectedMail.value?.id == mail.id) _selectedMail.value = current.copy(isRead = next)
+            if (_isDetailLoading.value) return
+            updateRead(current, isRead = !current.isRead, notify = true)
+        }
+
+        private fun updateRead(
+            mail: MailMessage,
+            isRead: Boolean,
+            notify: Boolean,
+        ) {
+            if (mail.id in _readUpdates.value) return
+            _readUpdates.value += mail.id
+            if (_selectedMail.value?.id == mail.id) _selectedMail.value = mail.copy(isRead = isRead)
             viewModelScope.launch {
                 try {
-                    mailRepository.setRead(mail.id, next)
-                    _statusMessage.tryEmit(if (next) "Marked as read" else "Marked as unread")
+                    mailRepository.setRead(mail.id, isRead)
+                    refreshFoldersQuietly()
+                    if (notify) _statusMessage.tryEmit(if (isRead) "Marked as read" else "Marked as unread")
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
-                    Log.w("MailViewModel", "Toggle read failed: ${e.javaClass.simpleName}")
+                    Log.w("MailViewModel", "Read update failed: ${e.javaClass.simpleName}")
                     if (_selectedMail.value?.id == mail.id) {
-                        _selectedMail.value = _selectedMail.value?.copy(isRead = !next)
+                        _selectedMail.value = _selectedMail.value?.copy(isRead = !isRead)
                     }
-                    _statusMessage.tryEmit("Could not update read status.")
+                    if (notify) _statusMessage.tryEmit("Could not update read status.")
                 } finally {
                     _readUpdates.value -= mail.id
                 }
